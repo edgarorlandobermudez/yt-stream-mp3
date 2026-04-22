@@ -371,6 +371,7 @@ def _run_download(
     orphans, manifest = _rename_id_files(
         DOWNLOADS_DIR, dest_dir, manifest, is_playlist,
         log_fn=lambda m: _emit("log", {"msg": m}),
+        flat_entries=flat_entries,
     )
     ok += orphans
 

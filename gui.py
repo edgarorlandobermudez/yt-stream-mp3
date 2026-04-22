@@ -173,6 +173,7 @@ def run_download(url, quality, limit, playlist_folder, output_dir,
         # Safety net: renombrar archivos huérfanos con nombre de video ID
         orphans, manifest = _rename_id_files(
             output_dir, dest_dir, manifest, is_playlist, log_fn=on_log,
+            flat_entries=flat_entries,
         )
         ok += orphans
 

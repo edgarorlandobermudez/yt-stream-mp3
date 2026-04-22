@@ -176,14 +176,29 @@ def _rename_id_files(
     manifest: dict[str, str] | None = None,
     is_playlist: bool = False,
     log_fn=None,
+    flat_entries: list[dict] | None = None,
 ) -> tuple[int, dict[str, str]]:
     """
     Busca MP3 con nombre de video ID (ej. AXvW4nIke2I.mp3) en scan_dir,
     los renombra usando metadatos ID3 embebidos, y actualiza el manifiesto.
+
+    Fuentes de metadatos (en orden de prioridad):
+      1. Tags ID3 embebidos por FFmpegMetadata
+      2. flat_entries de la extracción de playlist (si se proporcionan)
+      3. Nombre ya registrado en el manifiesto (si el archivo es un duplicado)
+
     Retorna (cantidad_renombrados, manifest_actualizado).
     """
     if manifest is None:
         manifest = _load_manifest(dest_dir)
+
+    # Índice de flat_entries por video ID para lookup rápido
+    flat_map: dict[str, dict] = {}
+    if flat_entries:
+        for entry in flat_entries:
+            eid = entry.get("id")
+            if eid:
+                flat_map[eid] = entry
 
     renamed = 0
     for mp3 in sorted(scan_dir.glob("*.mp3")):
@@ -191,31 +206,57 @@ def _rename_id_files(
         if not _VIDEO_ID_RE.match(stem):
             continue
 
-        # Leer metadatos ID3 embebidos por FFmpegMetadata
+        # Si el manifiesto ya conoce este ID y el archivo destino existe,
+        # el archivo actual es un duplicado — eliminarlo
+        if stem in manifest:
+            existing = dest_dir / manifest[stem]
+            if existing.exists() and existing != mp3:
+                mp3.unlink()
+                if log_fn:
+                    log_fn(f"  🗑  {stem}.mp3 duplicado, eliminado")
+                continue
+
+        # Fuente 1: Leer metadatos ID3 embebidos por FFmpegMetadata
+        info_like: dict = {}
         try:
             tags = ID3(str(mp3))
+            raw_title = str(tags.get("TIT2", "")) or ""
+            raw_artist = str(tags.get("TPE1", "")) or ""
+            if raw_title:
+                info_like = {"title": raw_title, "fulltitle": raw_title}
+                if raw_artist:
+                    info_like["uploader"] = raw_artist
         except Exception:
+            pass
+
+        # Fuente 2: flat_entries (título del playlist)
+        if not info_like and stem in flat_map:
+            fe = flat_map[stem]
+            t = fe.get("title") or ""
+            if t:
+                info_like = {"title": t, "fulltitle": t}
+                uploader = fe.get("uploader") or fe.get("channel") or ""
+                if uploader:
+                    info_like["uploader"] = uploader
+
+        if not info_like:
+            if log_fn:
+                log_fn(f"  ⚠  {stem}.mp3 sin metadatos, no se puede renombrar")
             continue
 
-        raw_title = str(tags.get("TIT2", "")) or ""
-        raw_artist = str(tags.get("TPE1", "")) or ""
-
-        if not raw_title:
-            continue
-
-        # Parsear "Artista - Canción" del título embebido
-        info_like: dict = {"title": raw_title, "fulltitle": raw_title}
-        if raw_artist:
-            info_like["uploader"] = raw_artist
         artist, title = _parse_artist_title(info_like)
 
         filename = _safe_filename(f"{artist} - {title}.mp3")
         new_path = dest_dir / filename
 
-        counter = 1
-        while new_path.exists() and new_path != mp3:
-            new_path = dest_dir / _safe_filename(f"{artist} - {title} ({counter}).mp3")
-            counter += 1
+        # Si ya existe con el mismo nombre, es un duplicado
+        if new_path.exists() and new_path != mp3:
+            mp3.unlink()
+            manifest[stem] = str(new_path.relative_to(dest_dir))
+            if log_fn:
+                log_fn(f"  🗑  {stem}.mp3 duplicado de {new_path.name}, eliminado")
+            renamed += 1
+            continue
 
         mp3.rename(new_path)
 
@@ -510,6 +551,7 @@ def download(
         orphans, manifest = _rename_id_files(
             output_dir, dest_dir, manifest, is_playlist,
             log_fn=lambda m: print(m),
+            flat_entries=flat_entries,
         )
         ok += orphans
 

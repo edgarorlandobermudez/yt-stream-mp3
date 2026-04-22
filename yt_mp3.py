@@ -7,8 +7,10 @@ Instalar dependencias:
     pip install -r requirements.txt
 """
 
+import json
 import re
 import sys
+import tempfile
 import argparse
 from pathlib import Path
 
@@ -34,6 +36,107 @@ _TITLE_NOISE = re.compile(
 )
 
 _current_track: dict = {"index": 0, "total": 0}
+
+MANIFEST_FILE = ".yt_manifest.json"
+
+
+# ---------------------------------------------------------------------------
+# Manifest helpers — descarga incremental de playlists
+# ---------------------------------------------------------------------------
+
+def _load_manifest(dest_dir: Path) -> dict[str, str]:
+    """Carga el manifiesto {video_id: filename} de un directorio."""
+    manifest_path = dest_dir / MANIFEST_FILE
+    if manifest_path.exists():
+        try:
+            return json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return {}
+    return {}
+
+
+def _save_manifest(dest_dir: Path, manifest: dict[str, str]) -> None:
+    """Guarda el manifiesto en el directorio."""
+    manifest_path = dest_dir / MANIFEST_FILE
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def _prune_manifest(dest_dir: Path, manifest: dict[str, str]) -> dict[str, str]:
+    """Devuelve solo las entradas del manifiesto cuyo archivo aún existe en disco."""
+    return {
+        vid: fname
+        for vid, fname in manifest.items()
+        if (dest_dir / fname).exists()
+    }
+
+
+def _write_temp_archive(existing_ids: dict[str, str]) -> Path:
+    """Crea un archivo temporal de archive de yt-dlp con los IDs ya descargados."""
+    fd, path = tempfile.mkstemp(suffix=".txt", prefix="yt_archive_")
+    import os as _os
+    with _os.fdopen(fd, "w") as f:
+        for video_id in existing_ids:
+            f.write(f"youtube {video_id}\n")
+    return Path(path)
+
+
+def _extract_flat(url: str, limit: int | None = None) -> tuple[dict, list[dict]]:
+    """Extrae info plana de la URL (sin descargar). Retorna (info_dict, flat_entries)."""
+    opts: dict = {"quiet": True, "extract_flat": True, "ignoreerrors": True}
+    if limit:
+        opts["playlistend"] = limit
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False) or {}
+    entries = info.get("entries") or []
+    return info, [e for e in entries if e]
+
+
+def _determine_dest_dir(
+    output_dir: Path,
+    is_playlist: bool,
+    playlist_folder: bool,
+    flat_info: dict,
+) -> Path:
+    """Calcula el directorio destino a partir de la info plana."""
+    if is_playlist and playlist_folder:
+        folder_name = _safe_filename(
+            flat_info.get("title") or flat_info.get("playlist_title") or "Playlist"
+        )
+        dest = output_dir / folder_name
+        dest.mkdir(exist_ok=True)
+        return dest
+    return output_dir
+
+
+def _incremental_setup(
+    dest_dir: Path,
+    flat_entries: list[dict],
+    log_fn=None,
+) -> tuple[dict[str, str], set[str], Path | None]:
+    """
+    Prepara la descarga incremental.
+    Retorna (manifest_pruned, ids_to_skip, archive_path).
+    archive_path es None si no hay nada que omitir.
+    """
+    manifest = _load_manifest(dest_dir)
+    manifest = _prune_manifest(dest_dir, manifest)
+
+    playlist_ids = {e.get("id") for e in flat_entries if e.get("id")}
+    already_have = playlist_ids & set(manifest.keys())
+    skipped = len(already_have)
+
+    archive_path = None
+    if already_have:
+        archive_path = _write_temp_archive(
+            {vid: manifest[vid] for vid in already_have}
+        )
+        if log_fn:
+            log_fn(f"⏭  {skipped} canción(es) ya descargadas, omitiendo")
+
+    return manifest, already_have, archive_path
 
 
 # ---------------------------------------------------------------------------
@@ -224,7 +327,8 @@ def download(
     for url in urls:
         print(f"\n🔍  Analizando: {url}")
 
-        total = _count_playlist(url)
+        flat_info, flat_entries = _extract_flat(url, limit)
+        total = len(flat_entries)
         is_playlist = total > 1
         effective = min(total, limit) if (limit and total) else total or 1
 
@@ -232,10 +336,27 @@ def download(
             print(f"📋  Playlist detectada: {effective} canciones"
                   + (" (limitado)" if limit and limit < total else ""))
 
-        _current_track["total"] = effective
+        # Determinar carpeta destino antes de descargar
+        dest_dir = _determine_dest_dir(output_dir, is_playlist, playlist_folder, flat_info)
+
+        # Descarga incremental: omitir canciones que ya existen
+        manifest, already_have, archive_path = _incremental_setup(
+            dest_dir, flat_entries, log_fn=lambda m: print(f"  {m}"),
+        )
+        to_download = effective - len(already_have)
+
+        if to_download <= 0:
+            print("  ✔  Todas las canciones ya están descargadas")
+            if archive_path:
+                archive_path.unlink(missing_ok=True)
+            continue
+
+        _current_track["total"] = to_download
         _current_track["index"] = 0
 
         opts = build_ydl_opts(output_dir, audio_quality, limit)
+        if archive_path:
+            opts["download_archive"] = str(archive_path)
 
         # Hook para contar pistas
         orig_hook = opts["progress_hooks"][0]
@@ -256,6 +377,8 @@ def download(
                 info = ydl.extract_info(url, download=True) or {}
         except yt_dlp.utils.DownloadError as exc:
             print(f"  ❌  Error: {exc}", file=sys.stderr)
+            if archive_path:
+                archive_path.unlink(missing_ok=True)
             continue
 
         # Determinar lista de entradas descargadas
@@ -270,29 +393,31 @@ def download(
             if not tmp_mp3.exists():
                 continue
 
-            # Subcarpeta por playlist
-            if is_playlist and playlist_folder:
-                playlist_name = _safe_filename(
-                    info.get("title") or info.get("playlist_title") or "Playlist"
-                )
-                dest_dir = output_dir / playlist_name
-                dest_dir.mkdir(exist_ok=True)
-            else:
-                dest_dir = output_dir
-
-            _rename_and_tag(
+            new_path = _rename_and_tag(
                 tmp_mp3,
                 dest_dir,
                 entry,
                 idx if is_playlist else None,
             )
             _cleanup_temp_source_files(output_dir, video_id)
+
+            # Registrar en manifiesto
+            manifest[video_id] = str(new_path.relative_to(dest_dir))
+            _save_manifest(dest_dir, manifest)
+
             artist, title = _parse_artist_title(entry)
             print(f"  🎧  [{idx}/{effective}] {artist} - {title}.mp3")
             ok += 1
 
+        if archive_path:
+            archive_path.unlink(missing_ok=True)
+
+        skipped = len(already_have)
         if is_playlist:
-            print(f"\n✔  Playlist: {ok}/{effective} canciones descargadas")
+            parts = [f"{ok} nuevas"]
+            if skipped:
+                parts.append(f"{skipped} existentes omitidas")
+            print(f"\n✔  Playlist: {', '.join(parts)} — {ok + skipped}/{effective} total")
         else:
             if ok == 0:
                 print("  ❌  No se encontró el archivo MP3 generado", file=sys.stderr)

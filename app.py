@@ -17,8 +17,14 @@ from flask_socketio import SocketIO, emit
 # Importar helpers de yt_mp3
 from yt_mp3 import (
     _cleanup_temp_source_files,
+    _determine_dest_dir,
+    _extract_flat,
+    _incremental_setup,
+    _load_manifest,
     _parse_artist_title,
+    _prune_manifest,
     _safe_filename,
+    _save_manifest,
     _write_id3_tags,
     _TITLE_NOISE,
 )
@@ -181,21 +187,6 @@ def _emit(event: str, data: dict):
     socketio.emit(event, data)
 
 
-def _count_playlist(url: str) -> int:
-    opts = {"quiet": True, "extract_flat": True, "ignoreerrors": True}
-
-    def _count_match_filter(_info, *, incomplete=False):
-        if _stop_event.is_set():
-            raise yt_dlp.utils.DownloadCancelled("Detenida por el usuario")
-        return None
-
-    opts["match_filter"] = _count_match_filter
-
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False) or {}
-        return len(info.get("entries") or [])
-
-
 def _run_download(
     url: str,
     quality: str,
@@ -211,14 +202,20 @@ def _run_download(
 
     if full_playlist:
         try:
-            total = _count_playlist(url)
-        except yt_dlp.utils.DownloadCancelled:
+            flat_info, flat_entries = _extract_flat(url, limit)
+        except Exception:
+            flat_info, flat_entries = {}, []
+
+        # Check cancellation during flat extraction
+        if _stop_event.is_set():
             _emit("log", {"msg": "⏹ Descarga detenida por el usuario"})
             return True
 
+        total = len(flat_entries)
         is_playlist = total > 1
         effective = min(total, limit) if (limit and total) else (total or 1)
     else:
+        flat_info, flat_entries = {}, []
         total = 1
         is_playlist = False
         effective = 1
@@ -231,7 +228,30 @@ def _run_download(
         if not full_playlist:
             _emit("log", {"msg": "🔢 Modo índice: solo se descargará el video del enlace"})
 
-    _emit("progress_init", {"total": effective})
+    # Determinar carpeta destino y preparar descarga incremental
+    dest_dir = _determine_dest_dir(DOWNLOADS_DIR, is_playlist, playlist_folder, flat_info)
+
+    archive_path = None
+    manifest: dict[str, str] = {}
+    already_have: set[str] = set()
+
+    if flat_entries:
+        manifest, already_have, archive_path = _incremental_setup(
+            dest_dir,
+            flat_entries,
+            log_fn=lambda m: _emit("log", {"msg": m}),
+        )
+        to_download = effective - len(already_have)
+
+        if to_download <= 0:
+            _emit("log", {"msg": "✔ Todas las canciones ya están descargadas"})
+            if archive_path:
+                archive_path.unlink(missing_ok=True)
+            return False
+    else:
+        to_download = effective
+
+    _emit("progress_init", {"total": to_download})
 
     current: dict = {"index": 0, "last_file": None}
 
@@ -244,7 +264,7 @@ def _run_download(
             if fname and fname != current["last_file"]:
                 current["last_file"] = fname
                 current["index"] += 1
-                _emit("track_start", {"index": current["index"], "total": effective})
+                _emit("track_start", {"index": current["index"], "total": to_download})
 
             downloaded = d.get("downloaded_bytes", 0)
             total_b = d.get("total_bytes") or d.get("total_bytes_estimate", 0)
@@ -253,7 +273,7 @@ def _run_download(
                 pct = round(downloaded / total_b * 100, 1)
                 speed_kb = round(speed / 1024, 1)
                 _emit("progress", {"pct": pct, "speed_kb": speed_kb,
-                                   "index": current["index"], "total": effective})
+                                   "index": current["index"], "total": to_download})
 
         elif d["status"] == "finished":
             _emit("log", {"msg": "  ✅ Convirtiendo a MP3…"})
@@ -283,15 +303,21 @@ def _run_download(
         opts["playlistend"] = limit
     if not full_playlist:
         opts["noplaylist"] = True
+    if archive_path:
+        opts["download_archive"] = str(archive_path)
 
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True) or {}
     except yt_dlp.utils.DownloadCancelled:
         _emit("log", {"msg": "⏹ Descarga detenida por el usuario"})
+        if archive_path:
+            archive_path.unlink(missing_ok=True)
         return True
     except yt_dlp.utils.DownloadError as exc:
         _emit("error", {"msg": str(exc)})
+        if archive_path:
+            archive_path.unlink(missing_ok=True)
         return False
 
     entries = info.get("entries") if is_playlist else [info]
@@ -301,21 +327,14 @@ def _run_download(
     for idx, entry in enumerate(entries, start=1):
         if _stop_event.is_set():
             _emit("log", {"msg": "⏹ Descarga detenida por el usuario"})
+            if archive_path:
+                archive_path.unlink(missing_ok=True)
             return True
 
         video_id = entry.get("id", "")
         tmp_mp3 = DOWNLOADS_DIR / f"{video_id}.mp3"
         if not tmp_mp3.exists():
             continue
-
-        if is_playlist and playlist_folder:
-            folder_name = _safe_filename(
-                info.get("title") or info.get("playlist_title") or "Playlist"
-            )
-            dest_dir = DOWNLOADS_DIR / folder_name
-            dest_dir.mkdir(exist_ok=True)
-        else:
-            dest_dir = DOWNLOADS_DIR
 
         artist, title = _parse_artist_title(entry)
         filename = _safe_filename(f"{artist} - {title}.mp3")
@@ -330,10 +349,14 @@ def _run_download(
         _write_id3_tags(new_path, entry, idx if is_playlist else None)
         _cleanup_temp_source_files(DOWNLOADS_DIR, video_id)
 
+        # Registrar en manifiesto
+        manifest[video_id] = str(new_path.relative_to(dest_dir))
+        _save_manifest(dest_dir, manifest)
+
         rel_path = str(new_path.relative_to(DOWNLOADS_DIR))
         _emit("track_done", {
             "index": idx,
-            "total": effective,
+            "total": to_download,
             "artist": artist,
             "title": title,
             "path": rel_path,
@@ -341,8 +364,16 @@ def _run_download(
         })
         ok += 1
 
-    msg = (f"🎉 Playlist completa: {ok}/{effective} canciones"
-           if is_playlist else f"🎧 Descarga completada: {ok} archivo(s)")
+    if archive_path:
+        archive_path.unlink(missing_ok=True)
+
+    skipped = len(already_have)
+    if is_playlist and skipped:
+        msg = f"🎉 Playlist: {ok} nuevas, {skipped} existentes omitidas — {ok + skipped}/{effective} total"
+    elif is_playlist:
+        msg = f"🎉 Playlist completa: {ok}/{effective} canciones"
+    else:
+        msg = f"🎧 Descarga completada: {ok} archivo(s)"
     _emit("log", {"msg": msg})
     return False
 

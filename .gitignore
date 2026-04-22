@@ -29,6 +29,7 @@ descargas/
 *.part
 *.ytdl
 *.temp
+.yt_manifest.json
 
 # ─── IDEs y editores ──────────────────────────────────────────────
 .vscode/
@@ -50,3 +51,13 @@ desktop.ini
 .github/skills/
 internal-agents/
 memories/
+
+# Agent files synced from platform-core (local use only, not for commit)
+.github/skills/
+.github/agents/
+.github/prompts/
+internal-agents/
+memories/
+.atl/
+memory/state.json
+update_super_orchestrator_inventory.py

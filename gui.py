@@ -16,8 +16,12 @@ from tkinter import filedialog, messagebox
 # Motor de descarga
 from yt_mp3 import (
     _cleanup_temp_source_files,
+    _determine_dest_dir,
+    _extract_flat,
+    _incremental_setup,
     _parse_artist_title,
     _safe_filename,
+    _save_manifest,
     _write_id3_tags,
 )
 import yt_dlp
@@ -51,19 +55,14 @@ DOWNLOADS_DEFAULT = Path(__file__).parent / "descargas"
 # Lógica de descarga (hilo separado)
 # ---------------------------------------------------------------------------
 
-def _count_playlist(url: str) -> int:
-    opts = {"quiet": True, "extract_flat": True, "ignoreerrors": True}
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False) or {}
-        return len(info.get("entries") or [])
-
 
 def run_download(url, quality, limit, playlist_folder, output_dir,
                  on_log, on_progress, on_track_done, on_finish):
     """Ejecuta la descarga en un hilo separado y envía callbacks a la GUI."""
     try:
         on_log(f"🔍 Analizando URL…")
-        total = _count_playlist(url)
+        flat_info, flat_entries = _extract_flat(url, limit)
+        total = len(flat_entries)
         is_playlist = total > 1
         effective = min(total, limit) if (limit and total) else (total or 1)
 
@@ -73,6 +72,28 @@ def run_download(url, quality, limit, playlist_folder, output_dir,
         else:
             on_log("🎵 Video individual detectado")
 
+        # Determinar carpeta destino y preparar descarga incremental
+        dest_dir = _determine_dest_dir(output_dir, is_playlist, playlist_folder, flat_info)
+
+        archive_path = None
+        manifest: dict[str, str] = {}
+        already_have: set[str] = set()
+
+        if flat_entries:
+            manifest, already_have, archive_path = _incremental_setup(
+                dest_dir, flat_entries, log_fn=on_log,
+            )
+            to_download = effective - len(already_have)
+
+            if to_download <= 0:
+                on_log("✔ Todas las canciones ya están descargadas")
+                if archive_path:
+                    archive_path.unlink(missing_ok=True)
+                on_finish(0)
+                return
+        else:
+            to_download = effective
+
         current = {"index": 0, "last_file": None}
 
         def progress_hook(d):
@@ -81,7 +102,7 @@ def run_download(url, quality, limit, playlist_folder, output_dir,
                 if fname and fname != current["last_file"]:
                     current["last_file"] = fname
                     current["index"] += 1
-                    on_log(f"⬇  [{current['index']}/{effective}] descargando…")
+                    on_log(f"⬇  [{current['index']}/{to_download}] descargando…")
 
                 downloaded = d.get("downloaded_bytes", 0)
                 total_b = d.get("total_bytes") or d.get("total_bytes_estimate", 0)
@@ -89,10 +110,9 @@ def run_download(url, quality, limit, playlist_folder, output_dir,
                 if total_b:
                     pct = downloaded / total_b * 100
                     speed_kb = speed / 1024
-                    # Progreso global: pista actual + fracción interna
-                    global_pct = ((current["index"] - 1) / effective * 100
-                                  + pct / effective)
-                    on_progress(global_pct, current["index"], effective, speed_kb)
+                    global_pct = ((current["index"] - 1) / to_download * 100
+                                  + pct / to_download)
+                    on_progress(global_pct, current["index"], to_download, speed_kb)
             elif d["status"] == "finished":
                 on_log("  ✅ Convirtiendo a MP3…")
 
@@ -112,6 +132,8 @@ def run_download(url, quality, limit, playlist_folder, output_dir,
         }
         if limit:
             opts["playlistend"] = limit
+        if archive_path:
+            opts["download_archive"] = str(archive_path)
 
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True) or {}
@@ -126,14 +148,6 @@ def run_download(url, quality, limit, playlist_folder, output_dir,
             if not tmp_mp3.exists():
                 continue
 
-            if is_playlist and playlist_folder:
-                folder_name = _safe_filename(
-                    info.get("title") or info.get("playlist_title") or "Playlist")
-                dest_dir = output_dir / folder_name
-                dest_dir.mkdir(exist_ok=True)
-            else:
-                dest_dir = output_dir
-
             artist, title = _parse_artist_title(entry)
             filename = _safe_filename(f"{artist} - {title}.mp3")
             new_path = dest_dir / filename
@@ -146,12 +160,24 @@ def run_download(url, quality, limit, playlist_folder, output_dir,
             _write_id3_tags(new_path, entry, idx if is_playlist else None)
             _cleanup_temp_source_files(output_dir, video_id)
 
+            # Registrar en manifiesto
+            manifest[video_id] = str(new_path.relative_to(dest_dir))
+            _save_manifest(dest_dir, manifest)
+
             size_mb = round(new_path.stat().st_size / 1_048_576, 1)
             on_track_done(artist, title, size_mb, str(new_path))
             ok += 1
 
-        msg = (f"🎉 Listo: {ok}/{effective} canciones"
-               if is_playlist else "🎧 Descarga completada")
+        if archive_path:
+            archive_path.unlink(missing_ok=True)
+
+        skipped = len(already_have)
+        if is_playlist and skipped:
+            msg = f"🎉 Listo: {ok} nuevas, {skipped} existentes — {ok + skipped}/{effective} total"
+        elif is_playlist:
+            msg = f"🎉 Listo: {ok}/{effective} canciones"
+        else:
+            msg = "🎧 Descarga completada"
         on_log(msg)
         on_finish(ok)
 

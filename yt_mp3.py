@@ -77,12 +77,16 @@ def _prune_manifest(dest_dir: Path, manifest: dict[str, str]) -> dict[str, str]:
 
 
 def _write_temp_archive(existing_ids: dict[str, str]) -> Path:
-    """Crea un archivo temporal de archive de yt-dlp con los IDs ya descargados."""
+    """Crea un archivo temporal de archive de yt-dlp con los IDs ya descargados.
+
+    El formato debe coincidir con el que yt-dlp usa internamente:
+    ``{ie_key} {video_id}`` — para YouTube el ie_key es ``Youtube`` (Y mayúscula).
+    """
     fd, path = tempfile.mkstemp(suffix=".txt", prefix="yt_archive_")
     import os as _os
     with _os.fdopen(fd, "w") as f:
         for video_id in existing_ids:
-            f.write(f"youtube {video_id}\n")
+            f.write(f"Youtube {video_id}\n")
     return Path(path)
 
 

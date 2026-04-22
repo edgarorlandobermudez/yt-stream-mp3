@@ -65,7 +65,7 @@ def test_temp_archive_content(dest):
     path = _write_temp_archive(ids)
     try:
         lines = path.read_text().strip().splitlines()
-        assert set(lines) == {"youtube abc123", "youtube def456"}
+        assert set(lines) == {"Youtube abc123", "Youtube def456"}
     finally:
         path.unlink(missing_ok=True)
 

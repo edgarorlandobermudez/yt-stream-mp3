@@ -99,6 +99,41 @@ def test_incremental_nothing_to_skip(dest):
     assert archive is None
 
 
+def test_incremental_finds_files_in_parent_dir(dest):
+    """Cuando dest_dir es subcarpeta pero los archivos están en output_dir (base)."""
+    sub = dest / "MyPlaylist"
+    sub.mkdir()
+    # Archivo y manifiesto en dest (output_dir), no en sub (dest_dir)
+    (dest / "song1.mp3").write_bytes(b"mp3")
+    _save_manifest(dest, {"vid1": "song1.mp3"})
+
+    flat_entries = [{"id": "vid1"}, {"id": "vid2"}]
+    manifest, already, archive = _incremental_setup(sub, flat_entries, output_dir=dest)
+
+    try:
+        assert "vid1" in already
+        assert "vid2" not in already
+        assert len(already) == 1
+    finally:
+        if archive:
+            archive.unlink(missing_ok=True)
+
+
+def test_incremental_finds_id_named_files_on_disk(dest):
+    """Detecta archivos <video_id>.mp3 huérfanos sin manifiesto."""
+    (dest / "AXvW4nIke2I.mp3").write_bytes(b"mp3")  # 11-char video ID file
+
+    flat_entries = [{"id": "AXvW4nIke2I"}, {"id": "newvid00001"}]
+    manifest, already, archive = _incremental_setup(dest, flat_entries)
+
+    try:
+        assert "AXvW4nIke2I" in already
+        assert "newvid00001" not in already
+    finally:
+        if archive:
+            archive.unlink(missing_ok=True)
+
+
 # ── _determine_dest_dir ─────────────────────────────────────────────
 
 def test_determine_dest_dir_playlist(dest):

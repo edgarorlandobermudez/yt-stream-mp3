@@ -117,17 +117,41 @@ def _determine_dest_dir(
 def _incremental_setup(
     dest_dir: Path,
     flat_entries: list[dict],
+    output_dir: Path | None = None,
     log_fn=None,
 ) -> tuple[dict[str, str], set[str], Path | None]:
     """
     Prepara la descarga incremental.
+    Busca archivos existentes en dest_dir Y en output_dir (base).
     Retorna (manifest_pruned, ids_to_skip, archive_path).
     archive_path es None si no hay nada que omitir.
     """
     manifest = _load_manifest(dest_dir)
     manifest = _prune_manifest(dest_dir, manifest)
 
+    # Si dest_dir es subcarpeta, también buscar en output_dir (base)
+    if output_dir and output_dir != dest_dir:
+        parent_manifest = _load_manifest(output_dir)
+        parent_manifest = _prune_manifest(output_dir, parent_manifest)
+        for vid, fname in parent_manifest.items():
+            if vid not in manifest:
+                manifest[vid] = fname
+
     playlist_ids = {e.get("id") for e in flat_entries if e.get("id")}
+
+    # Además del manifiesto, buscar archivos <video_id>.mp3 directamente en disco
+    # (cubre descargas previas donde el rename o el manifiesto fallaron)
+    scan_dirs = [dest_dir]
+    if output_dir and output_dir != dest_dir:
+        scan_dirs.append(output_dir)
+    for scan_dir in scan_dirs:
+        for vid in playlist_ids:
+            if vid in manifest:
+                continue
+            id_file = scan_dir / f"{vid}.mp3"
+            if id_file.exists():
+                manifest[vid] = id_file.name
+
     already_have = playlist_ids & set(manifest.keys())
     skipped = len(already_have)
 
@@ -408,7 +432,8 @@ def download(
 
         # Descarga incremental: omitir canciones que ya existen
         manifest, already_have, archive_path = _incremental_setup(
-            dest_dir, flat_entries, log_fn=lambda m: print(f"  {m}"),
+            dest_dir, flat_entries, output_dir=output_dir,
+            log_fn=lambda m: print(f"  {m}"),
         )
         to_download = effective - len(already_have)
 

@@ -82,7 +82,7 @@ def run_download(url, quality, limit, playlist_folder, output_dir,
 
         if flat_entries:
             manifest, already_have, archive_path = _incremental_setup(
-                dest_dir, flat_entries, log_fn=on_log,
+                dest_dir, flat_entries, output_dir=output_dir, log_fn=on_log,
             )
             to_download = effective - len(already_have)
 

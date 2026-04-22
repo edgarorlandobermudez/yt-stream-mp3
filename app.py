@@ -240,6 +240,7 @@ def _run_download(
         manifest, already_have, archive_path = _incremental_setup(
             dest_dir,
             flat_entries,
+            output_dir=DOWNLOADS_DIR,
             log_fn=lambda m: _emit("log", {"msg": m}),
         )
         to_download = effective - len(already_have)

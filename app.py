@@ -23,6 +23,7 @@ from yt_mp3 import (
     _load_manifest,
     _parse_artist_title,
     _prune_manifest,
+    _rename_id_files,
     _safe_filename,
     _save_manifest,
     _write_id3_tags,
@@ -320,8 +321,9 @@ def _run_download(
             archive_path.unlink(missing_ok=True)
         return False
 
-    entries = info.get("entries") if is_playlist else [info]
-    entries = [e for e in (entries or []) if e]
+    # list() fuerza materialización de LazyList/generadores de yt-dlp
+    entries = list(info.get("entries") or []) if is_playlist else [info]
+    entries = [e for e in entries if e]
 
     ok = 0
     for idx, entry in enumerate(entries, start=1):
@@ -363,6 +365,13 @@ def _run_download(
             "size_mb": round(new_path.stat().st_size / 1_048_576, 1),
         })
         ok += 1
+
+    # Safety net: renombrar archivos huérfanos con nombre de video ID
+    orphans, manifest = _rename_id_files(
+        DOWNLOADS_DIR, dest_dir, manifest, is_playlist,
+        log_fn=lambda m: _emit("log", {"msg": m}),
+    )
+    ok += orphans
 
     if archive_path:
         archive_path.unlink(missing_ok=True)

@@ -39,6 +39,9 @@ _current_track: dict = {"index": 0, "total": 0}
 
 MANIFEST_FILE = ".yt_manifest.json"
 
+# YouTube video IDs: 11 chars, base64url alphabet
+_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
 
 # ---------------------------------------------------------------------------
 # Manifest helpers — descarga incremental de playlists
@@ -137,6 +140,70 @@ def _incremental_setup(
             log_fn(f"⏭  {skipped} canción(es) ya descargadas, omitiendo")
 
     return manifest, already_have, archive_path
+
+
+def _rename_id_files(
+    scan_dir: Path,
+    dest_dir: Path,
+    manifest: dict[str, str] | None = None,
+    is_playlist: bool = False,
+    log_fn=None,
+) -> tuple[int, dict[str, str]]:
+    """
+    Busca MP3 con nombre de video ID (ej. AXvW4nIke2I.mp3) en scan_dir,
+    los renombra usando metadatos ID3 embebidos, y actualiza el manifiesto.
+    Retorna (cantidad_renombrados, manifest_actualizado).
+    """
+    if manifest is None:
+        manifest = _load_manifest(dest_dir)
+
+    renamed = 0
+    for mp3 in sorted(scan_dir.glob("*.mp3")):
+        stem = mp3.stem
+        if not _VIDEO_ID_RE.match(stem):
+            continue
+
+        # Leer metadatos ID3 embebidos por FFmpegMetadata
+        try:
+            tags = ID3(str(mp3))
+        except Exception:
+            continue
+
+        raw_title = str(tags.get("TIT2", "")) or ""
+        raw_artist = str(tags.get("TPE1", "")) or ""
+
+        if not raw_title:
+            continue
+
+        # Parsear "Artista - Canción" del título embebido
+        info_like: dict = {"title": raw_title, "fulltitle": raw_title}
+        if raw_artist:
+            info_like["uploader"] = raw_artist
+        artist, title = _parse_artist_title(info_like)
+
+        filename = _safe_filename(f"{artist} - {title}.mp3")
+        new_path = dest_dir / filename
+
+        counter = 1
+        while new_path.exists() and new_path != mp3:
+            new_path = dest_dir / _safe_filename(f"{artist} - {title} ({counter}).mp3")
+            counter += 1
+
+        mp3.rename(new_path)
+
+        # Reescribir tags limpios
+        _write_id3_tags(new_path, info_like, None)
+
+        manifest[stem] = str(new_path.relative_to(dest_dir))
+        renamed += 1
+
+        if log_fn:
+            log_fn(f"  🔄  {stem}.mp3 → {new_path.name}")
+
+    if renamed:
+        _save_manifest(dest_dir, manifest)
+
+    return renamed, manifest
 
 
 # ---------------------------------------------------------------------------
@@ -382,8 +449,9 @@ def download(
             continue
 
         # Determinar lista de entradas descargadas
-        entries = info.get("entries") if is_playlist else [info]
-        entries = [e for e in (entries or []) if e]
+        # list() fuerza la materialización de LazyList/generadores de yt-dlp
+        entries = list(info.get("entries") or []) if is_playlist else [info]
+        entries = [e for e in entries if e]
 
         ok = 0
         for idx, entry in enumerate(entries, start=1):
@@ -408,6 +476,13 @@ def download(
             artist, title = _parse_artist_title(entry)
             print(f"  🎧  [{idx}/{effective}] {artist} - {title}.mp3")
             ok += 1
+
+        # Safety net: renombrar archivos huérfanos con nombre de video ID
+        orphans, manifest = _rename_id_files(
+            output_dir, dest_dir, manifest, is_playlist,
+            log_fn=lambda m: print(m),
+        )
+        ok += orphans
 
         if archive_path:
             archive_path.unlink(missing_ok=True)

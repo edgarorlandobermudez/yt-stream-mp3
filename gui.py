@@ -20,6 +20,7 @@ from yt_mp3 import (
     _extract_flat,
     _incremental_setup,
     _parse_artist_title,
+    _rename_id_files,
     _safe_filename,
     _save_manifest,
     _write_id3_tags,
@@ -138,8 +139,9 @@ def run_download(url, quality, limit, playlist_folder, output_dir,
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True) or {}
 
-        entries = info.get("entries") if is_playlist else [info]
-        entries = [e for e in (entries or []) if e]
+        # list() fuerza materialización de LazyList/generadores de yt-dlp
+        entries = list(info.get("entries") or []) if is_playlist else [info]
+        entries = [e for e in entries if e]
 
         ok = 0
         for idx, entry in enumerate(entries, start=1):
@@ -167,6 +169,12 @@ def run_download(url, quality, limit, playlist_folder, output_dir,
             size_mb = round(new_path.stat().st_size / 1_048_576, 1)
             on_track_done(artist, title, size_mb, str(new_path))
             ok += 1
+
+        # Safety net: renombrar archivos huérfanos con nombre de video ID
+        orphans, manifest = _rename_id_files(
+            output_dir, dest_dir, manifest, is_playlist, log_fn=on_log,
+        )
+        ok += orphans
 
         if archive_path:
             archive_path.unlink(missing_ok=True)

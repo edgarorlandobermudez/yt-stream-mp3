@@ -6,9 +6,11 @@ import pytest
 
 from yt_mp3 import (
     MANIFEST_FILE,
+    _VIDEO_ID_RE,
     _load_manifest,
     _save_manifest,
     _prune_manifest,
+    _rename_id_files,
     _write_temp_archive,
     _incremental_setup,
     _determine_dest_dir,
@@ -115,3 +117,50 @@ def test_determine_dest_dir_no_folder(dest):
     info = {"title": "My Playlist"}
     result = _determine_dest_dir(dest, is_playlist=True, playlist_folder=False, flat_info=info)
     assert result == dest
+
+
+# ── _rename_id_files ────────────────────────────────────────────────
+
+def _make_fake_id3_mp3(path: Path, title: str, artist: str):
+    """Crea un MP3 mínimo con tags ID3 simulados."""
+    from mutagen.id3 import ID3, TIT2, TPE1
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Minimal valid MP3 frame (silence)
+    path.write_bytes(b"\xff\xfb\x90\x00" + b"\x00" * 417)
+    tags = ID3()
+    tags["TIT2"] = TIT2(encoding=3, text=title)
+    tags["TPE1"] = TPE1(encoding=3, text=artist)
+    tags.save(str(path))
+
+
+def test_rename_id_files_renames_matching(dest):
+    _make_fake_id3_mp3(dest / "AXvW4nIke2I.mp3", "Artist - Song Title", "SomeUploader")
+    renamed, manifest = _rename_id_files(dest, dest)
+    assert renamed == 1
+    assert "AXvW4nIke2I" in manifest
+    assert not (dest / "AXvW4nIke2I.mp3").exists()
+    assert (dest / "Artist - Song Title.mp3").exists()
+
+
+def test_rename_id_files_ignores_non_id_names(dest):
+    (dest / "Queen - We Will Rock You.mp3").write_bytes(b"mp3data")
+    renamed, manifest = _rename_id_files(dest, dest)
+    assert renamed == 0
+    assert (dest / "Queen - We Will Rock You.mp3").exists()
+
+
+def test_rename_id_files_skips_no_tags(dest):
+    (dest / "AXvW4nIke2I.mp3").write_bytes(b"not a real mp3")
+    renamed, manifest = _rename_id_files(dest, dest)
+    assert renamed == 0
+
+
+def test_video_id_regex():
+    assert _VIDEO_ID_RE.match("AXvW4nIke2I")
+    assert _VIDEO_ID_RE.match("dQw4w9WgXcQ")
+    assert _VIDEO_ID_RE.match("zjx0D1Ivy-Q")
+    assert _VIDEO_ID_RE.match("bKJSJngH__c")
+    assert not _VIDEO_ID_RE.match("Queen - Song")
+    assert not _VIDEO_ID_RE.match("short")
+    assert not _VIDEO_ID_RE.match("toolongstringhere")

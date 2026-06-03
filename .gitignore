@@ -61,3 +61,16 @@ memories/
 .atl/
 memory/state.json
 update_super_orchestrator_inventory.py
+.opencode/
+.code/
+domains/control-plane/
+domains/security/enterprise-policies/
+domains/knowledge/docs/standards/
+domains/automation/mcp/
+AGENTS.md
+GEMINI.md
+opencode.json
+copilot-instructions.md
+.env.example
+.vscode/mcp-servers.json
+.vscode/mcp.json

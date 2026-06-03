@@ -1,0 +1,810 @@
+# agents/catalog/skills.yaml
+# First-class skill registry for platform-core agents.
+#
+# PURPOSE:
+#   Define every skill as a typed, versioned, discoverable entity.
+#   Skills have explicit I/O contracts — no more opaque string labels.
+#   This file is the authoritative source for skill metadata.
+#   Agents reference skills by `id` in agents.yaml.
+#
+# BREAKING CHANGE POLICY:
+#   - Additive changes (new optional output, new optional input): bump minor version (1.0 → 1.1)
+#   - Renamed/removed fields: bump major version (1.0 → 2.0) + add deprecation period
+#   - Any breaking change requires updating agents/shared/handoff-schemas.md in the same commit
+#
+# VALIDATION:
+#   make validate-catalog-schema
+
+schema_version: "1.0"
+last_updated: "2026-04-10"
+
+# ──────────────────────────────────────────────────────────────
+# TYPE SYSTEM (subset of JSON Schema)
+# ──────────────────────────────────────────────────────────────
+# Allowed types: string | string[] | number | boolean | object | enum
+# Use 'enum' with 'values: [...]' for constrained strings
+# Secret values: always type: string with format: secret-ref (never actual values)
+
+# ──────────────────────────────────────────────────────────────
+# CLOUD DOMAIN
+# ──────────────────────────────────────────────────────────────
+
+skills:
+
+  - id: cloud-architecture
+    version: "1.0"
+    status: active
+    owned_by: cloud-agent
+    pmp_code: CLD
+    description: |
+      Design cloud architecture for Azure, AWS, or GCP. Produces an ADR,
+      service list, region selection, and network topology decision.
+    tags: [cloud, azure, aws, gcp, architecture, landing-zone]
+    inputs:
+      user_intent:
+        type: string
+        required: true
+        description: "Original user request verbatim"
+      constraints:
+        type: string[]
+        required: false
+        description: "Enterprise policy paths or infrastructure constraints"
+    outputs:
+      region:
+        type: string
+        description: "Selected cloud region (e.g. eastus, us-east-1)"
+      provider:
+        type: enum
+        values: [azure, aws, gcp]
+        description: "Cloud provider selected"
+      services:
+        type: string[]
+        description: "Cloud services to provision"
+      network_topology:
+        type: enum
+        values: [hub-spoke, vnet, vpc, vwan]
+        description: "Network design pattern"
+      availability_zones:
+        type: string[]
+        description: "Target AZs"
+      adr_path:
+        type: string
+        description: "Repo-relative path to produced ADR"
+    policy_refs:
+      - domains/security/enterprise-policies/security-policy.md
+      - domains/security/enterprise-policies/cost-policy.md
+      - domains/security/enterprise-policies/naming-conventions.md
+
+  - id: provider-selection
+    version: "1.0"
+    status: active
+    owned_by: cloud-agent
+    pmp_code: CLD
+    description: "Evaluate and recommend cloud provider based on workload, compliance, and cost."
+    tags: [cloud, azure, aws, gcp, recommendation]
+    inputs:
+      workload_type:
+        type: string
+        required: true
+        description: "Type of workload (e.g. web-api, ml-training, data-warehouse)"
+      compliance_requirements:
+        type: string[]
+        required: false
+        description: "Compliance frameworks required (e.g. pci, hipaa, iso27001)"
+    outputs:
+      provider:
+        type: enum
+        values: [azure, aws, gcp]
+        description: "Recommended provider"
+      rationale:
+        type: string
+        description: "Explanation of the selection decision"
+
+# ──────────────────────────────────────────────────────────────
+# INFRASTRUCTURE DOMAIN
+# ──────────────────────────────────────────────────────────────
+
+  - id: terraform-module
+    version: "1.1"
+    status: active
+    owned_by: infrastructure-agent
+    pmp_code: INF
+    description: |
+      Generate a modular, policy-compliant Terraform module for a given cloud resource.
+      Outputs include main.tf, variables.tf, outputs.tf, and provider.tf.
+    tags: [terraform, iac, azure, aws, gcp, infrastructure]
+    inputs:
+      provider:
+        type: enum
+        values: [azure, aws, gcp]
+        required: true
+      resource_type:
+        type: string
+        required: true
+        description: "Target resource (e.g. aks, rds, gke, s3)"
+      region:
+        type: string
+        required: true
+      environment:
+        type: enum
+        values: [dev, staging, prod]
+        required: false
+        default: prod
+    outputs:
+      module_path:
+        type: string
+        description: "Repo-relative path to the generated Terraform module"
+      cluster_name:
+        type: string
+        description: "Resource name (when applicable)"
+      tf_outputs:
+        type: object
+        description: "Key Terraform output values (resource IDs, endpoints)"
+    policy_refs:
+      - domains/security/enterprise-policies/terraform-policy.md
+      - domains/security/enterprise-policies/tagging-policy.md
+      - domains/security/enterprise-policies/naming-conventions.md
+    changelog:
+      - version: "1.1"
+        change: "Added 'environment' input for workspace-based module parameterization"
+        breaking: false
+      - version: "1.0"
+        change: "Initial version"
+
+  - id: kubernetes-manifest
+    version: "1.0"
+    status: active
+    owned_by: infrastructure-agent
+    pmp_code: INF
+    description: "Generate Kubernetes manifests (Deployment, Service, HPA, NetworkPolicy, RBAC)."
+    tags: [kubernetes, k8s, manifests, helm, infrastructure]
+    inputs:
+      cluster_name:
+        type: string
+        required: true
+      namespace:
+        type: string
+        required: true
+      workload_type:
+        type: enum
+        values: [deployment, statefulset, daemonset, job, cronjob]
+        required: true
+    outputs:
+      manifest_path:
+        type: string
+        description: "Path to generated manifest directory"
+      helm_chart:
+        type: string
+        description: "Path to Helm chart if generated"
+
+  - id: platform-networking
+    version: "1.0"
+    status: active
+    owned_by: infrastructure-agent
+    pmp_code: INF
+    description: "Design and generate VNet/VPC topology, NSGs, subnets, and peering."
+    tags: [networking, vnet, vpc, nsg, firewall, infrastructure]
+    inputs:
+      provider:
+        type: enum
+        values: [azure, aws, gcp]
+        required: true
+      topology:
+        type: enum
+        values: [hub-spoke, flat, three-tier]
+        required: true
+    outputs:
+      vnet_name:
+        type: string
+      resource_group:
+        type: string
+      network_module_path:
+        type: string
+
+# ──────────────────────────────────────────────────────────────
+# DEVOPS / DELIVERY DOMAIN
+# ──────────────────────────────────────────────────────────────
+
+  - id: ci-cd-pipeline
+    version: "1.0"
+    status: active
+    owned_by: devops-agent
+    pmp_code: DVO
+    description: |
+      Generate a CI/CD pipeline for GitHub Actions, Azure DevOps, or GitLab CI.
+      Includes build, test, scan, and deploy stages with rollback support.
+    tags: [ci-cd, github-actions, azure-devops, gitlab-ci, delivery]
+    inputs:
+      platform:
+        type: enum
+        values: [github-actions, azure-devops, gitlab-ci]
+        required: true
+      deploy_target:
+        type: string
+        required: true
+        description: "cluster/namespace format (e.g. prod-aks-001/platform)"
+      module_path:
+        type: string
+        required: false
+        description: "Terraform module path — enables infra-in-pipeline pattern"
+    outputs:
+      pipeline_path:
+        type: string
+        description: "Path to the generated pipeline YAML"
+      pipeline_platform:
+        type: enum
+        values: [github-actions, azure-devops, gitlab-ci]
+      environments:
+        type: string[]
+        description: "Deployment environments declared in the pipeline"
+    policy_refs:
+      - domains/security/enterprise-policies/delivery-controls-policy.md
+
+  - id: container-build
+    version: "1.0"
+    status: active
+    owned_by: devops-agent
+    pmp_code: DVO
+    description: "Generate a secure, minimal Dockerfile with multi-stage build and non-root user."
+    tags: [docker, container, dockerfile, build, delivery]
+    inputs:
+      language:
+        type: enum
+        values: [python, nodejs, java, go, dotnet, ruby]
+        required: true
+      base_image:
+        type: string
+        required: false
+        description: "Custom base image (overrides default minimal image)"
+    outputs:
+      dockerfile_path:
+        type: string
+      image_tag_strategy:
+        type: enum
+        values: [sha, semver, latest]
+
+  - id: helm-chart
+    version: "1.0"
+    status: active
+    owned_by: devops-agent
+    pmp_code: DVO
+    description: "Generate a Helm chart for deploying a service to Kubernetes."
+    tags: [helm, kubernetes, deployment, delivery]
+    inputs:
+      service_name:
+        type: string
+        required: true
+      namespace:
+        type: string
+        required: true
+      replicas:
+        type: number
+        required: false
+        default: 2
+    outputs:
+      helm_chart:
+        type: string
+        description: "Path to generated Helm chart"
+
+# ──────────────────────────────────────────────────────────────
+# SECURITY DOMAIN
+# ──────────────────────────────────────────────────────────────
+
+  - id: sast-scan
+    version: "1.0"
+    status: active
+    owned_by: devsecops-agent
+    pmp_code: SEC
+    description: "Run SAST (Semgrep, Bandit, CodeQL) on source code and produce a findings report."
+    tags: [sast, security, code-scan, semgrep, bandit, codeql]
+    inputs:
+      target_path:
+        type: string
+        required: true
+        description: "Repo-relative path to scan"
+      language:
+        type: string
+        required: false
+    outputs:
+      compliance_status:
+        type: enum
+        values: [pass, fail, exception-required]
+      critical_findings:
+        type: number
+      high_findings:
+        type: number
+      scan_artifacts:
+        type: string[]
+        description: "Paths to scan reports"
+
+  - id: secrets-scan
+    version: "1.0"
+    status: active
+    owned_by: devsecops-agent
+    pmp_code: SEC
+    description: "Detect hardcoded secrets, tokens, and credentials in source code and IaC."
+    tags: [secrets, truffleHog, gitleaks, security, compliance]
+    inputs:
+      target_path:
+        type: string
+        required: true
+    outputs:
+      compliance_status:
+        type: enum
+        values: [pass, fail, exception-required]
+      critical_findings:
+        type: number
+      scan_artifacts:
+        type: string[]
+
+  - id: container-security-scan
+    version: "1.0"
+    status: active
+    owned_by: devsecops-agent
+    pmp_code: SEC
+    description: "Scan container images for vulnerabilities using Trivy or Grype."
+    tags: [trivy, grype, container, docker, security, cve]
+    inputs:
+      image_ref:
+        type: string
+        required: true
+        description: "Container image reference (registry/image:tag or @digest)"
+    outputs:
+      compliance_status:
+        type: enum
+        values: [pass, fail, exception-required]
+      critical_findings:
+        type: number
+      high_findings:
+        type: number
+      remediation_required:
+        type: string[]
+        description: "CVE IDs requiring fix"
+
+  - id: policy-compliance-gate
+    version: "1.0"
+    status: active
+    owned_by: devsecops-agent
+    pmp_code: SEC
+    description: "Validate artifacts against enterprise policies (naming, tagging, terraform, security)."
+    tags: [policy, compliance, opa, enterprise-policies, checkov]
+    inputs:
+      artifact_paths:
+        type: string[]
+        required: true
+    outputs:
+      compliance_status:
+        type: enum
+        values: [pass, fail, exception-required]
+      exception_refs:
+        type: string[]
+        description: "Approved exception doc paths"
+
+# ──────────────────────────────────────────────────────────────
+# OBSERVABILITY DOMAIN
+# ──────────────────────────────────────────────────────────────
+
+  - id: grafana-dashboard
+    version: "1.0"
+    status: active
+    owned_by: observability-agent
+    pmp_code: OBS
+    description: "Generate a Grafana dashboard as code (JSON + provisioning YAML) for a service."
+    tags: [grafana, dashboard, observability, metrics, prometheus]
+    inputs:
+      service_name:
+        type: string
+        required: true
+      datasource:
+        type: enum
+        values: [prometheus, loki, tempo, azure-monitor, mssql]
+        required: true
+    outputs:
+      dashboard_path:
+        type: string
+        description: "Path to dashboard JSON file"
+      provisioning_path:
+        type: string
+        description: "Path to Grafana provisioning YAML"
+
+  - id: alert-rules
+    version: "1.0"
+    status: active
+    owned_by: observability-agent
+    pmp_code: OBS
+    description: "Generate Prometheus/AlertManager rules or Azure Monitor alert definitions."
+    tags: [alerting, prometheus, alertmanager, azure-monitor, observability]
+    inputs:
+      service_name:
+        type: string
+        required: true
+      slo_target:
+        type: number
+        required: false
+        description: "SLO target percentage (e.g. 99.9)"
+    outputs:
+      alert_rules_path:
+        type: string
+      runbook_path:
+        type: string
+
+# ──────────────────────────────────────────────────────────────
+# SRE DOMAIN
+# ──────────────────────────────────────────────────────────────
+
+  - id: slo-definition
+    version: "1.0"
+    status: active
+    owned_by: sre-agent
+    pmp_code: OBS
+    description: "Define SLIs, SLOs, and error budgets for a service. Produces SLO document."
+    tags: [slo, sli, error-budget, reliability, sre]
+    inputs:
+      service_name:
+        type: string
+        required: true
+      slo_target:
+        type: number
+        required: true
+        description: "Availability target (e.g. 99.9)"
+    outputs:
+      slo_path:
+        type: string
+      error_budget_path:
+        type: string
+
+  - id: incident-runbook
+    version: "1.0"
+    status: active
+    owned_by: sre-agent
+    pmp_code: OBS
+    description: "Generate an incident response runbook for a service or alert."
+    tags: [runbook, incident-response, sre, on-call]
+    inputs:
+      service_name:
+        type: string
+        required: true
+      alert_name:
+        type: string
+        required: false
+    outputs:
+      runbook_path:
+        type: string
+
+# ──────────────────────────────────────────────────────────────
+# DATA DOMAIN
+# ──────────────────────────────────────────────────────────────
+
+  - id: etl-pipeline
+    version: "1.0"
+    status: active
+    owned_by: data-agent
+    pmp_code: DAT
+    description: "Design and generate an ETL/ELT pipeline using dbt, Airflow, or Spark."
+    tags: [etl, dbt, airflow, spark, data-pipeline, data]
+    inputs:
+      source_system:
+        type: string
+        required: true
+      destination:
+        type: string
+        required: true
+      framework:
+        type: enum
+        values: [dbt, airflow, spark, azure-data-factory]
+        required: true
+    outputs:
+      pipeline_path:
+        type: string
+      schema_path:
+        type: string
+
+  - id: streaming-pipeline
+    version: "1.0"
+    status: active
+    owned_by: data-agent
+    pmp_code: DAT
+    description: "Design event streaming pipeline using Kafka or Azure Event Hubs."
+    tags: [kafka, event-hubs, streaming, data]
+    inputs:
+      broker:
+        type: enum
+        values: [kafka, azure-event-hubs, aws-kinesis]
+        required: true
+      throughput_target:
+        type: string
+        required: false
+        description: "e.g. '10k msg/s'"
+    outputs:
+      consumer_config_path:
+        type: string
+      producer_config_path:
+        type: string
+
+# ──────────────────────────────────────────────────────────────
+# DBA DOMAIN
+# ──────────────────────────────────────────────────────────────
+
+  - id: database-schema
+    version: "1.0"
+    status: active
+    owned_by: dba-agent
+    pmp_code: DBA
+    description: "Design normalized database schema with migrations, indexes, and constraints."
+    tags: [postgresql, mysql, mssql, schema, migrations, dba]
+    inputs:
+      engine:
+        type: enum
+        values: [postgresql, mysql, mssql, azure-sql]
+        required: true
+      entities:
+        type: string[]
+        required: true
+        description: "Domain entities to model (e.g. [user, order, product])"
+    outputs:
+      migration_path:
+        type: string
+      schema_diagram_path:
+        type: string
+
+  - id: database-ha-config
+    version: "1.0"
+    status: active
+    owned_by: dba-agent
+    pmp_code: DBA
+    description: "Configure high-availability, replication, and backup strategy for a database."
+    tags: [ha, replication, backup, postgresql, mssql, dba]
+    inputs:
+      engine:
+        type: enum
+        values: [postgresql, mysql, mssql, azure-sql]
+        required: true
+      rpo_minutes:
+        type: number
+        required: true
+        description: "Recovery Point Objective in minutes"
+    outputs:
+      ha_config_path:
+        type: string
+      backup_policy_path:
+        type: string
+
+# ──────────────────────────────────────────────────────────────
+# AI / ML DOMAIN
+# ──────────────────────────────────────────────────────────────
+
+  - id: ml-pipeline
+    version: "1.0"
+    status: active
+    owned_by: ai-agent
+    pmp_code: AIA
+    description: "Design and generate an ML training pipeline with experiment tracking."
+    tags: [mlops, training, mlflow, kubeflow, azure-ml, ai]
+    inputs:
+      framework:
+        type: enum
+        values: [pytorch, tensorflow, sklearn, huggingface]
+        required: true
+      orchestrator:
+        type: enum
+        values: [kubeflow, azure-ml, aws-sagemaker, vertex-ai]
+        required: false
+    outputs:
+      pipeline_path:
+        type: string
+      experiment_config_path:
+        type: string
+
+  - id: llm-integration
+    version: "1.0"
+    status: active
+    owned_by: ai-agent
+    pmp_code: AIA
+    description: "Integrate LLM APIs (OpenAI, Azure OpenAI, Anthropic) with LangChain or Semantic Kernel."
+    tags: [llm, langchain, semantic-kernel, openai, azure-openai, rag, ai]
+    inputs:
+      provider:
+        type: enum
+        values: [openai, azure-openai, anthropic, google-gemini]
+        required: true
+      pattern:
+        type: enum
+        values: [rag, chat, agent, fine-tuning]
+        required: true
+    outputs:
+      integration_path:
+        type: string
+      chain_config_path:
+        type: string
+
+# ──────────────────────────────────────────────────────────────
+# COST / FINOPS DOMAIN
+# ──────────────────────────────────────────────────────────────
+
+  - id: cost-analysis
+    version: "1.0"
+    status: active
+    owned_by: cost-agent
+    pmp_code: CST
+    description: "Analyze cloud resource costs, identify orphaned resources, and recommend savings."
+    tags: [finops, cost, rightsizing, reserved-instances, cloud]
+    inputs:
+      provider:
+        type: enum
+        values: [azure, aws, gcp]
+        required: true
+      resource_group_or_account:
+        type: string
+        required: false
+    outputs:
+      report_path:
+        type: string
+      savings_estimate_usd:
+        type: number
+      recommendations:
+        type: string[]
+        description: "Prioritized cost optimization recommendations"
+
+# ──────────────────────────────────────────────────────────────
+# DOCUMENTATION DOMAIN
+# ──────────────────────────────────────────────────────────────
+
+  - id: architecture-decision-record
+    version: "1.0"
+    status: active
+    owned_by: documentation-agent
+    pmp_code: DOC
+    description: "Produce an Architecture Decision Record (ADR) for a design or infrastructure choice."
+    tags: [adr, documentation, architecture, decision]
+    inputs:
+      decision_title:
+        type: string
+        required: true
+      context:
+        type: string
+        required: true
+      options_considered:
+        type: string[]
+        required: true
+    outputs:
+      adr_path:
+        type: string
+
+  - id: operational-runbook
+    version: "1.0"
+    status: active
+    owned_by: documentation-agent
+    pmp_code: DOC
+    description: "Produce an operational runbook for deploying, monitoring, or rolling back a service."
+    tags: [runbook, operations, documentation]
+    inputs:
+      service_name:
+        type: string
+        required: true
+      upstream_artifacts:
+        type: string[]
+        required: true
+        description: "Paths to deployment configs, IaC, pipeline files"
+    outputs:
+      runbook_path:
+        type: string
+
+  - id: master-planning
+    version: "1.0"
+    status: active
+    owned_by: master-planner-agent
+    pmp_code: MPL
+    description: "Turn a raw idea into a complete execution-ready master plan covering PRD, architecture, data model, API contracts, backlog, risks, metrics, and evolution."
+    tags: [planning, prd, roadmap, backlog, architecture, product, solution-design]
+    inputs:
+      user_request:
+        type: string
+        required: true
+        description: "Original idea or requirement"
+      context:
+        type: object
+        required: false
+        description: "Known systems, constraints, audience, and preferences"
+      constraints:
+        type: string[]
+        required: false
+        description: "Policy or delivery constraints"
+      depth:
+        type: enum
+        values: [shallow, medium, deep, expert]
+        required: false
+        default: medium
+    outputs:
+      initiative_slug:
+        type: string
+      master_plan_path:
+        type: string
+      solution_summary:
+        type: string
+      backlog_epics:
+        type: string[]
+      success_metrics:
+        type: string[]
+      evolution_phases:
+        type: string[]
+
+# ──────────────────────────────────────────────────────────────
+# QA DOMAIN
+# ──────────────────────────────────────────────────────────────
+
+  - id: artifact-validation
+    version: "1.0"
+    status: active
+    owned_by: qa-validator
+    pmp_code: ORC
+    description: |
+      Validate all artifacts produced in an execution chain before delivery.
+      Runs terraform validate, helm lint, yaml parse, python ruff, http checks.
+    tags: [qa, validation, terraform, helm, yaml, http]
+    inputs:
+      produced_artifacts:
+        type: string[]
+        required: true
+        description: "All artifact paths with type labels from accumulated @results"
+      task_id:
+        type: string
+        required: true
+      endpoints:
+        type: string[]
+        required: false
+        description: "HTTP endpoints to verify with curl"
+    outputs:
+      qa_status:
+        type: enum
+        values: [pass, pass-with-warnings, fail]
+      broken_items:
+        type: string[]
+        description: "Items that failed validation — empty if qa_status=pass"
+      qa_report_path:
+        type: string
+
+# ──────────────────────────────────────────────────────────────
+# SYSADMIN DOMAIN
+# ──────────────────────────────────────────────────────────────
+
+  - id: os-hardening
+    version: "1.0"
+    status: active
+    owned_by: sysadmin-agent
+    pmp_code: SYS
+    description: "Apply CIS benchmark hardening to a Linux server with automated scripts."
+    tags: [hardening, cis, linux, security, sysadmin]
+    inputs:
+      os_distribution:
+        type: enum
+        values: [ubuntu, debian, rhel, centos, amazon-linux]
+        required: true
+      cis_level:
+        type: enum
+        values: ["1", "2"]
+        required: false
+        default: "1"
+    outputs:
+      hardening_script_path:
+        type: string
+      compliance_report_path:
+        type: string
+
+  - id: shell-automation
+    version: "1.0"
+    status: active
+    owned_by: sysadmin-agent
+    pmp_code: SYS
+    description: "Generate idempotent shell scripts for system configuration or automation tasks."
+    tags: [bash, shell, automation, linux, sysadmin]
+    inputs:
+      task_description:
+        type: string
+        required: true
+      target_os:
+        type: enum
+        values: [ubuntu, debian, rhel, centos]
+        required: true
+    outputs:
+      script_path:
+        type: string

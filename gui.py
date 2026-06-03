@@ -27,6 +27,20 @@ from yt_mp3 import (
 )
 import yt_dlp
 
+# Spotify resolver (no requiere API keys)
+try:
+    from spotify_resolver import (
+        is_spotify_url,
+        parse_spotify_url,
+        playlist_info_and_tracks,
+        track_from_id,
+        album_tracks_from_id,
+    )
+    import requests as _req
+    _SPOTIFY_AVAILABLE = True
+except ImportError:
+    _SPOTIFY_AVAILABLE = False
+
 try:
     import static_ffmpeg
     static_ffmpeg.add_paths()
@@ -48,6 +62,8 @@ BORDER   = "#2e2e3e"
 TEXT     = "#f0f0f5"
 MUTED    = "#8888aa"
 GREEN    = "#4caf7d"
+SPOTIFY  = "#1db954"   # Spotify brand green
+SPOTIFY2 = "#1ed760"
 
 DOWNLOADS_DEFAULT = Path(__file__).parent / "descargas"
 
@@ -56,6 +72,189 @@ DOWNLOADS_DEFAULT = Path(__file__).parent / "descargas"
 # Lógica de descarga (hilo separado)
 # ---------------------------------------------------------------------------
 
+
+def _write_spotify_tags_gui(path: Path, track: dict, track_number: int | None = None) -> None:
+    """Escribe tags ID3 desde metadatos Spotify, incluyendo portada de álbum."""
+    try:
+        from mutagen.id3 import (
+            ID3, ID3NoHeaderError, TIT2, TPE1, TALB, TDRC, TRCK, APIC,
+        )
+        try:
+            tags = ID3(str(path))
+        except ID3NoHeaderError:
+            tags = ID3()
+        name = track.get('name', '')
+        artist = track.get('artist', '')
+        album = track.get('album_name', '')
+        year = track.get('year', '') or (
+            track.get('release_date', '')[:4] if track.get('release_date') else ''
+        )
+        if name:
+            tags['TIT2'] = TIT2(encoding=3, text=name)
+        if artist:
+            tags['TPE1'] = TPE1(encoding=3, text=artist)
+        if album:
+            tags['TALB'] = TALB(encoding=3, text=album)
+        if year:
+            tags['TDRC'] = TDRC(encoding=3, text=year)
+        if track_number:
+            tags['TRCK'] = TRCK(encoding=3, text=str(track_number))
+        cover_url = track.get('cover_url')
+        if cover_url and _SPOTIFY_AVAILABLE:
+            try:
+                resp = _req.get(cover_url, timeout=10)
+                if resp.ok:
+                    mime = resp.headers.get('content-type', 'image/jpeg').split(';')[0].strip()
+                    tags['APIC:'] = APIC(
+                        encoding=3, mime=mime, type=3, desc='Cover', data=resp.content
+                    )
+            except Exception:
+                pass
+        tags.save(str(path))
+    except Exception:
+        pass
+
+
+def run_spotify_download(url, quality, limit, playlist_folder, output_dir,
+                         on_log, on_progress, on_track_done, on_finish,
+                         stop_event: threading.Event | None = None):
+    """Descarga una canción/álbum/playlist de Spotify buscando en YouTube."""
+    if not _SPOTIFY_AVAILABLE:
+        on_log("❌ spotify_resolver no disponible. Instala: pip install requests")
+        on_finish(0)
+        return
+
+    if stop_event and stop_event.is_set():
+        on_log("⏹ Descarga detenida")
+        on_finish(0)
+        return
+
+    on_log("🟢 Resolviendo en Spotify…")
+    parsed = parse_spotify_url(url)
+    if not parsed:
+        on_log("❌ URL de Spotify inválida.")
+        on_finish(0)
+        return
+
+    kind, sid = parsed
+    playlist_name: str | None = None
+    try:
+        if kind == 'playlist':
+            playlist_name, tracks = playlist_info_and_tracks(sid)
+            on_log(f"🎵 Playlist: {playlist_name} — {len(tracks)} canciones")
+        elif kind == 'track':
+            track = track_from_id(sid)
+            tracks = [track]
+            on_log(f"🎵 Canción: {track.get('artist')} - {track.get('name')}")
+        elif kind == 'album':
+            tracks = album_tracks_from_id(sid)
+            playlist_name = tracks[0].get('album_name') if tracks else None
+            on_log(f"💿 Álbum: {playlist_name} — {len(tracks)} canciones")
+        else:
+            on_log(f"❌ Tipo de Spotify no soportado: {kind}")
+            on_finish(0)
+            return
+    except Exception as exc:
+        on_log(f"❌ Error al resolver Spotify: {exc}")
+        on_finish(0)
+        return
+
+    if limit:
+        tracks = tracks[:limit]
+
+    total = len(tracks)
+    if not total:
+        on_log("⚠ No se encontraron canciones.")
+        on_finish(0)
+        return
+
+    is_col = total > 1
+    flat_info = {"title": playlist_name} if playlist_name else {}
+    dest_dir = _determine_dest_dir(output_dir, is_col, playlist_folder, flat_info)
+
+    ok = 0
+    for idx, track in enumerate(tracks, start=1):
+        if stop_event and stop_event.is_set():
+            on_log("⏹ Descarga detenida por el usuario")
+            on_finish(ok)
+            return
+
+        artist = track.get('artist', '')
+        name = track.get('name', '')
+        query = f"ytsearch1:{artist} - {name}"
+        on_log(f"🔍 [{idx}/{total}] {artist} - {name}")
+
+        current = {"last_file": None}
+
+        def progress_hook(d, _idx=idx, _total=total):
+            if stop_event and stop_event.is_set():
+                raise yt_dlp.utils.DownloadCancelled("Detenida")
+            if d["status"] == "downloading":
+                downloaded = d.get("downloaded_bytes", 0)
+                total_b = d.get("total_bytes") or d.get("total_bytes_estimate", 0)
+                speed = d.get("speed") or 0
+                if total_b:
+                    pct = downloaded / total_b * 100
+                    global_pct = ((_idx - 1) / _total * 100 + pct / _total)
+                    on_progress(global_pct, _idx, _total, speed / 1024)
+            elif d["status"] == "finished":
+                on_log("  ✅ Convirtiendo a MP3…")
+
+        opts: dict = {
+            "format": "bestaudio/best",
+            "outtmpl": str(output_dir / "%(id)s.%(ext)s"),
+            "postprocessors": [
+                {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": quality},
+                {"key": "FFmpegMetadata", "add_metadata": True},
+            ],
+            "progress_hooks": [progress_hook],
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "ignoreerrors": True,
+        }
+
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(query, download=True) or {}
+        except yt_dlp.utils.DownloadCancelled:
+            on_log("⏹ Descarga detenida por el usuario")
+            on_finish(ok)
+            return
+        except Exception as exc:
+            on_log(f"  ⚠ Error: {artist} - {name}: {exc}")
+            continue
+
+        entries = list(info.get("entries") or [])
+        entry = next((e for e in entries if e), None) or (info if info.get("id") else None)
+        if not entry:
+            on_log(f"  ⚠ No encontrado en YouTube: {artist} - {name}")
+            continue
+
+        video_id = entry.get("id", "")
+        tmp_mp3 = output_dir / f"{video_id}.mp3"
+        if not tmp_mp3.exists():
+            on_log(f"  ⚠ Archivo no generado: {artist} - {name}")
+            continue
+
+        filename = _safe_filename(f"{artist} - {name}.mp3")
+        new_path = dest_dir / filename
+        counter = 1
+        while new_path.exists() and new_path != tmp_mp3:
+            new_path = dest_dir / _safe_filename(f"{artist} - {name} ({counter}).mp3")
+            counter += 1
+
+        tmp_mp3.rename(new_path)
+        _write_spotify_tags_gui(new_path, track, idx if is_col else None)
+        _cleanup_temp_source_files(output_dir, video_id)
+
+        size_mb = round(new_path.stat().st_size / 1_048_576, 1)
+        on_track_done(artist, name, size_mb, str(new_path))
+        ok += 1
+
+    label = "Playlist" if kind == "playlist" else ("Álbum" if kind == "album" else "Canción")
+    on_log(f"🎉 {label} de Spotify: {ok}/{total} descargadas")
+    on_finish(ok)
 
 def run_download(url, quality, limit, playlist_folder, output_dir,
                  on_log, on_progress, on_track_done, on_finish):
@@ -203,14 +402,16 @@ class App(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("🎵 yt-stream-mp3")
-        self.geometry("720x780")
-        self.minsize(560, 600)
+        self.geometry("720x820")
+        self.minsize(560, 640)
         self.configure(fg_color=BG)
 
         self._output_dir = DOWNLOADS_DEFAULT
         self._output_dir.mkdir(exist_ok=True)
         self._downloading = False
         self._files: list[dict] = []
+        self._source = 'youtube'        # 'youtube' | 'spotify'
+        self._stop_event = threading.Event()
 
         self._build_ui()
         self._load_files()
@@ -240,23 +441,44 @@ class App(ctk.CTk):
         form.grid(row=1, column=0, padx=24, pady=8, sticky="ew")
         form.grid_columnconfigure((0, 1, 2), weight=1)
 
+        # ── Source selector (YouTube / Spotify) ─────────────────────────
+        src_row = ctk.CTkFrame(form, fg_color="transparent")
+        src_row.grid(row=0, column=0, columnspan=3, padx=18, pady=(14, 6), sticky="w")
+        ctk.CTkLabel(src_row, text="Fuente:", text_color=MUTED,
+                     font=ctk.CTkFont(size=12)).pack(side="left", padx=(0, 10))
+        self.btn_yt = ctk.CTkButton(
+            src_row, text="▶ YouTube", width=120, height=30,
+            fg_color=ACCENT, hover_color=ACCENT2, text_color="white",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=lambda: self._set_source('youtube'))
+        self.btn_yt.pack(side="left", padx=2)
+        self.btn_sp = ctk.CTkButton(
+            src_row, text="🟢 Spotify", width=120, height=30,
+            fg_color=SURFACE, hover_color=BORDER, text_color=MUTED,
+            border_width=1, border_color=BORDER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=lambda: self._set_source('spotify'))
+        self.btn_sp.pack(side="left", padx=2)
+        if not _SPOTIFY_AVAILABLE:
+            self.btn_sp.configure(state="disabled", text="🟢 Spotify (instala requests)")
+
         # URL
-        ctk.CTkLabel(form, text="URL de YouTube (video o playlist)",
-                     text_color=MUTED, font=ctk.CTkFont(size=12)
-                     ).grid(row=0, column=0, columnspan=3,
-                            padx=18, pady=(16, 2), sticky="w")
+        self.url_label = ctk.CTkLabel(form, text="URL de YouTube (video o playlist)",
+                     text_color=MUTED, font=ctk.CTkFont(size=12))
+        self.url_label.grid(row=1, column=0, columnspan=3,
+                            padx=18, pady=(4, 2), sticky="w")
         self.url_entry = ctk.CTkEntry(
             form, placeholder_text="https://www.youtube.com/watch?v=…",
             height=40, fg_color=SURFACE, border_color=BORDER,
             text_color=TEXT, font=ctk.CTkFont(size=13))
-        self.url_entry.grid(row=1, column=0, columnspan=3,
+        self.url_entry.grid(row=2, column=0, columnspan=3,
                             padx=18, pady=(0, 10), sticky="ew")
         self.url_entry.bind("<Return>", lambda _: self._start_download())
 
         # Calidad
         ctk.CTkLabel(form, text="Calidad", text_color=MUTED,
                      font=ctk.CTkFont(size=12)
-                     ).grid(row=2, column=0, padx=18, pady=(0, 2), sticky="w")
+                     ).grid(row=3, column=0, padx=18, pady=(0, 2), sticky="w")
         self.quality_var = ctk.StringVar(value="192 kbps — Alta")
         self.quality_menu = ctk.CTkOptionMenu(
             form,
@@ -267,36 +489,36 @@ class App(ctk.CTk):
             fg_color=SURFACE, button_color=ACCENT,
             button_hover_color=ACCENT2, text_color=TEXT,
             font=ctk.CTkFont(size=12))
-        self.quality_menu.grid(row=3, column=0, padx=18,
+        self.quality_menu.grid(row=4, column=0, padx=18,
                                pady=(0, 12), sticky="ew")
 
         # Límite
         ctk.CTkLabel(form, text="Límite de canciones",
                      text_color=MUTED, font=ctk.CTkFont(size=12)
-                     ).grid(row=2, column=1, padx=8, pady=(0, 2), sticky="w")
+                     ).grid(row=3, column=1, padx=8, pady=(0, 2), sticky="w")
         self.limit_entry = ctk.CTkEntry(
             form, placeholder_text="Sin límite",
             height=36, fg_color=SURFACE, border_color=BORDER,
             text_color=TEXT, font=ctk.CTkFont(size=12))
-        self.limit_entry.grid(row=3, column=1, padx=8,
+        self.limit_entry.grid(row=4, column=1, padx=8,
                               pady=(0, 12), sticky="ew")
 
         # Carpeta salida
         ctk.CTkLabel(form, text="Carpeta de salida",
                      text_color=MUTED, font=ctk.CTkFont(size=12)
-                     ).grid(row=2, column=2, padx=(8, 18), pady=(0, 2), sticky="w")
+                     ).grid(row=3, column=2, padx=(8, 18), pady=(0, 2), sticky="w")
         self.folder_btn = ctk.CTkButton(
             form, text="📂 descargas",
             fg_color=SURFACE, hover_color=BORDER, text_color=TEXT,
             border_width=1, border_color=BORDER, height=36,
             font=ctk.CTkFont(size=11),
             command=self._pick_folder)
-        self.folder_btn.grid(row=3, column=2, padx=(8, 18),
+        self.folder_btn.grid(row=4, column=2, padx=(8, 18),
                              pady=(0, 12), sticky="ew")
 
         # Toggle subcarpeta playlist
         tog_row = ctk.CTkFrame(form, fg_color="transparent")
-        tog_row.grid(row=4, column=0, columnspan=3,
+        tog_row.grid(row=5, column=0, columnspan=3,
                      padx=18, pady=(0, 14), sticky="w")
         self.playlist_folder_var = ctk.BooleanVar(value=True)
         ctk.CTkSwitch(tog_row, text="Crear subcarpeta por playlist",
@@ -312,7 +534,7 @@ class App(ctk.CTk):
             text_color="white",
             font=ctk.CTkFont(size=14, weight="bold"),
             command=self._start_download)
-        self.dl_btn.grid(row=5, column=0, columnspan=3,
+        self.dl_btn.grid(row=6, column=0, columnspan=3,
                          padx=18, pady=(0, 18), sticky="ew")
 
         # ── Progress card ───────────────────────────────────────────────
@@ -402,6 +624,32 @@ class App(ctk.CTk):
     # Acciones
     # ------------------------------------------------------------------
 
+    def _set_source(self, src: str):
+        """Cambia entre fuente YouTube y Spotify."""
+        self._source = src
+        if src == 'spotify':
+            self.btn_sp.configure(fg_color=SPOTIFY, hover_color=SPOTIFY2,
+                                  text_color="white", border_width=0)
+            self.btn_yt.configure(fg_color=SURFACE, hover_color=BORDER,
+                                  text_color=MUTED, border_width=1,
+                                  border_color=BORDER)
+            self.url_label.configure(text="URL de Spotify (canción, álbum o playlist)")
+            self.url_entry.configure(
+                placeholder_text="https://open.spotify.com/playlist/…")
+            self.dl_btn.configure(text="⬇  Descargar desde Spotify",
+                                  fg_color=SPOTIFY, hover_color=SPOTIFY2)
+        else:
+            self.btn_yt.configure(fg_color=ACCENT, hover_color=ACCENT2,
+                                  text_color="white", border_width=0)
+            self.btn_sp.configure(fg_color=SURFACE, hover_color=BORDER,
+                                  text_color=MUTED, border_width=1,
+                                  border_color=BORDER)
+            self.url_label.configure(text="URL de YouTube (video o playlist)")
+            self.url_entry.configure(
+                placeholder_text="https://www.youtube.com/watch?v=…")
+            self.dl_btn.configure(text="⬇  Descargar MP3",
+                                  fg_color=ACCENT, hover_color=ACCENT2)
+
     def _pick_folder(self):
         path = filedialog.askdirectory(title="Selecciona carpeta de salida",
                                        initialdir=self._output_dir)
@@ -417,7 +665,8 @@ class App(ctk.CTk):
 
         url = self.url_entry.get().strip()
         if not url:
-            messagebox.showwarning("URL vacía", "Ingresa una URL de YouTube.")
+            src_label = "Spotify" if self._source == "spotify" else "YouTube"
+            messagebox.showwarning("URL vacía", f"Ingresa una URL de {src_label}.")
             return
 
         quality = self.quality_var.get().split()[0]  # "192"
@@ -426,21 +675,34 @@ class App(ctk.CTk):
         playlist_folder = self.playlist_folder_var.get()
 
         self._downloading = True
+        self._stop_event.clear()
+        btn_color = SPOTIFY if self._source == 'spotify' else "#555555"
         self.dl_btn.configure(state="disabled", text="⏳ Descargando…",
-                              fg_color="#555555")
+                              fg_color=btn_color)
         self._clear_log()
         self.prog_bar.set(0)
         self.prog_label.configure(text="Iniciando…")
         self.prog_pct.configure(text="0%")
 
-        threading.Thread(
-            target=run_download,
-            args=(url, quality, limit, playlist_folder,
-                  self._output_dir,
-                  self._cb_log, self._cb_progress,
-                  self._cb_track_done, self._cb_finish),
-            daemon=True
-        ).start()
+        if self._source == 'spotify':
+            threading.Thread(
+                target=run_spotify_download,
+                args=(url, quality, limit, playlist_folder,
+                      self._output_dir,
+                      self._cb_log, self._cb_progress,
+                      self._cb_track_done, self._cb_finish,
+                      self._stop_event),
+                daemon=True
+            ).start()
+        else:
+            threading.Thread(
+                target=run_download,
+                args=(url, quality, limit, playlist_folder,
+                      self._output_dir,
+                      self._cb_log, self._cb_progress,
+                      self._cb_track_done, self._cb_finish),
+                daemon=True
+            ).start()
 
     def _open_folder(self):
         path = str(self._output_dir)

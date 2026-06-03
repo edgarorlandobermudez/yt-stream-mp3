@@ -1,0 +1,1319 @@
+version: 2
+description: |
+  Central routing index for active platform-core agents (AIP v1).
+  v2: Removed dead-weight bundled_path/contract-legacy fields (see ADR-0002).
+      Skills now reference agents/catalog/skills.yaml by ID (typed I/O contracts).
+      Added mandatory_gate and pmp_code fields.
+  
+  NAMING NOTE: The main orchestrator is registered as "platform-orchestrator" internally,
+  but users should invoke it as "super-orchestrator" from CLI/Codex/VS Code.
+  Both names route to the same workflow. The skill file uses "super-orchestrator" for UX consistency.
+  
+  EVOLUTION v3.2: See agents/orchestration/super-orchestrator/evolution-v3.2.md for:
+  - Task complexity triage (simple/moderate/complex)
+  - Adaptive ambiguity detection
+  - Impact-based gating
+  - Context caching
+  - Parallel execution
+  - Conversational synthesis modes
+schema_version: "2.0"
+skills_registry: agents/catalog/skills.yaml
+protocol: aip-v1
+invocation_spec: domains/knowledge/docs/standards/agent-invocation-protocol.md
+handoff_schema: agents/shared/handoff-schemas.md
+response_format: agents/shared/response-format.md
+conventions: agents/shared/conventions.md
+security_baseline: agents/shared/security-baseline.md
+proactive_improvement_protocol: agents/shared/proactive-improvements.md
+quickstart: QUICKSTART-ORCHESTRATOR.md
+examples: agents/orchestration/super-orchestrator/examples.md
+evolution: agents/orchestration/super-orchestrator/evolution-v3.2.md
+defaults:
+  source_surface: internal-agents
+  discovery_order:
+    - source_path
+    - skill_file
+agents:
+  - name: platform-orchestrator
+    domain: orchestration
+    invoke_as: super-orchestrator          # User-facing name (CLI/Codex/VS Code)
+    aliases: [platform-orchestrator]       # Internal/legacy name still works
+    source_path: internal-agents/orchestrator.agent.md
+    skill_file: .github/skills/super-orchestrator/SKILL.md
+    pmp_code: ORC
+    skill_refs: []
+    priority: critical
+    status: active
+    mandatory_gate: false
+    can_invoke: all
+    typical_phase: orchestrate
+
+  - name: cloud-agent
+    domain: cloud
+    invoke_as: cloud-agent
+    source_path: internal-agents/cloud.agent.md
+    skill_file: .github/skills/cloud-agent/SKILL.md
+    pmp_code: CLD
+    skill_refs:
+      - cloud-architecture
+      - provider-selection
+    priority: high
+    status: active
+    mandatory_gate: false
+    receives_from: [platform-orchestrator]
+    can_delegate_to: []
+    typical_phase: design
+
+  - name: infrastructure-agent
+    domain: infrastructure
+    invoke_as: infrastructure-agent
+    source_path: internal-agents/infrastructure.agent.md
+    skill_file: .github/skills/infrastructure-agent/SKILL.md
+    pmp_code: INF
+    skill_refs:
+      - terraform-module
+      - kubernetes-manifest
+      - platform-networking
+    priority: high
+    status: active
+    mandatory_gate: false
+    receives_from: [platform-orchestrator, cloud-agent]
+    can_delegate_to: []
+    typical_phase: implement
+
+  - name: devops-agent
+    domain: devops
+    invoke_as: devops-agent
+    source_path: internal-agents/devops.agent.md
+    skill_file: .github/skills/devops-agent/SKILL.md
+    pmp_code: DVO
+    skill_refs:
+      - ci-cd-pipeline
+      - container-build
+      - helm-chart
+    priority: high
+    status: active
+    mandatory_gate: false
+    receives_from: [platform-orchestrator, infrastructure-agent]
+    can_delegate_to: [devsecops-agent, sre-agent]
+    typical_phase: implement
+
+  - name: devsecops-agent
+    domain: security
+    invoke_as: devsecops-agent
+    source_path: internal-agents/devsecops.agent.md
+    skill_file: .github/skills/devsecops-agent/SKILL.md
+    pmp_code: SEC
+    skill_refs:
+      - sast-scan
+      - secrets-scan
+      - container-security-scan
+      - policy-compliance-gate
+    priority: high
+    status: active
+    mandatory_gate: true
+    gate_condition: "required when infrastructure-agent or devops-agent produces artifacts"
+    receives_from: [platform-orchestrator, infrastructure-agent, devops-agent, cloud-agent, data-agent, ai-agent]
+    can_delegate_to: []
+    typical_phase: validate
+
+  - name: observability-agent
+    domain: observability
+    invoke_as: observability-agent
+    source_path: internal-agents/observability.agent.md
+    skill_file: .github/skills/observability-engineer/SKILL.md
+    pmp_code: OBS
+    skill_refs:
+      - grafana-dashboard
+      - alert-rules
+    priority: high
+    status: active
+    mandatory_gate: false
+    receives_from: [platform-orchestrator, infrastructure-agent, devops-agent, data-agent, ai-agent]
+    can_delegate_to: [sre-agent]
+    typical_phase: implement
+
+  - name: observability-engineer
+    domain: observability
+    invoke_as: observability-engineer
+    source_path: .github/agents/observability-engineer.agent.md
+    skill_file: .github/skills/super-orchestrator/SKILL.md
+    pmp_code: OBS
+    skill_refs:
+      - grafana-dashboard
+      - alert-rules
+    priority: high
+    status: active
+    mandatory_gate: false
+    receives_from: [platform-orchestrator]
+    can_delegate_to: []
+    typical_phase: implement
+    notes: Preferred over observability-agent when Grafana MCP is available
+
+  - name: sre-agent
+    domain: sre
+    invoke_as: sre-agent
+    source_path: internal-agents/sre.agent.md
+    skill_file: .github/skills/sre-agent/SKILL.md
+    pmp_code: OBS
+    skill_refs:
+      - slo-definition
+      - incident-runbook
+    priority: medium
+    status: active
+    mandatory_gate: false
+    receives_from: [platform-orchestrator, observability-agent, infrastructure-agent, devops-agent]
+    can_delegate_to: []
+    typical_phase: validate
+
+  - name: data-agent
+    domain: data
+    invoke_as: data-agent
+    source_path: internal-agents/data.agent.md
+    skill_file: .github/skills/data-agent/SKILL.md
+    pmp_code: DAT
+    skill_refs:
+      - etl-pipeline
+      - streaming-pipeline
+    priority: medium
+    status: active
+    mandatory_gate: false
+    receives_from: [platform-orchestrator, infrastructure-agent]
+    can_delegate_to: [devsecops-agent]
+    typical_phase: implement
+
+  - name: ai-agent
+    domain: ai
+    invoke_as: ai-agent
+    source_path: internal-agents/ai.agent.md
+    skill_file: .github/skills/ai-agent/SKILL.md
+    pmp_code: AIA
+    skill_refs:
+      - ml-pipeline
+      - llm-integration
+    priority: medium
+    status: active
+    mandatory_gate: false
+    receives_from: [platform-orchestrator, infrastructure-agent, data-agent]
+    can_delegate_to: [data-agent, infrastructure-agent]
+    typical_phase: implement
+
+  - name: sysadmin-agent
+    domain: sysadmin
+    invoke_as: sysadmin-agent
+    source_path: internal-agents/sysadmin.agent.md
+    skill_file: .github/skills/sysadmin-agent/SKILL.md
+    pmp_code: SYS
+    skill_refs:
+      - os-hardening
+      - shell-automation
+    priority: medium
+    status: active
+    mandatory_gate: false
+    receives_from: [platform-orchestrator, infrastructure-agent]
+    can_delegate_to: []
+    typical_phase: implement
+
+  - name: dba-agent
+    domain: dba
+    invoke_as: dba-agent
+    source_path: internal-agents/dba.agent.md
+    skill_file: .github/skills/dba-agent/SKILL.md
+    agent_file: .github/agents/dba-agent.agent.md
+    pmp_code: DBA
+    skill_refs:
+      - database-schema
+      - database-ha-config
+      - cross-engine-migration
+      - query-optimization
+      - execution-plan-analysis
+      - security-hardening-rbac
+    priority: medium
+    status: active
+    mandatory_gate: false
+    receives_from: [platform-orchestrator, infrastructure-agent, backend-engineer-agent, data-agent]
+    can_delegate_to: [devsecops-agent, documentation-agent]
+    typical_phase: implement
+    notes: "Senior DBA (15+ yr). PostgreSQL, MySQL, SQL Server, Oracle, Cosmos DB. Cross-engine migrations, execution plan analysis, RBAC/TDE/RLS, CLI-ready scripts."
+
+  - name: cost-agent
+    domain: cost
+    invoke_as: cost-agent
+    source_path: internal-agents/cost.agent.md
+    skill_file: .github/skills/cost-agent/SKILL.md
+    pmp_code: CST
+    skill_refs:
+      - cost-analysis
+    priority: medium
+    status: active
+    mandatory_gate: false
+    receives_from: [platform-orchestrator, cloud-agent, infrastructure-agent]
+    can_delegate_to: []
+    typical_phase: validate
+
+  - name: qa-validator
+    domain: qa
+    invoke_as: qa-validator
+    source_path: internal-agents/qa-validator.agent.md
+    skill_file: .github/skills/qa-validator/SKILL.md
+    pmp_code: ORC
+    skill_refs:
+      - artifact-validation
+    priority: critical
+    status: active
+    mandatory_gate: true
+    gate_condition: "ALWAYS invoked after all domain agents and before documentation-agent + synthesis"
+    receives_from: [platform-orchestrator]
+    can_delegate_to: []
+    typical_phase: validate
+
+  - name: documentation-agent
+    domain: documentation
+    invoke_as: documentation-agent
+    source_path: internal-agents/documentation.agent.md
+    skill_file: .github/skills/documentation-agent/SKILL.md
+    pmp_code: DOC
+    skill_refs:
+      - architecture-decision-record
+      - operational-runbook
+    priority: medium
+    status: active
+    mandatory_gate: false
+    chain_position: last
+    receives_from: [platform-orchestrator, cloud-agent, infrastructure-agent, devops-agent, devsecops-agent, observability-agent, sre-agent, data-agent, ai-agent, sysadmin-agent, dba-agent, cost-agent, qa-validator, master-planner-agent]
+    can_delegate_to: []
+    typical_phase: document
+    notes: "Always LAST in chain — invoked after qa-validator passes, synthesizes all upstream artifacts"
+
+
+  - name: value-dashboard-agent
+    domain: dashboards
+    invoke_as: value-dashboard-agent
+    source_path: internal-agents/value-dashboard.agent.md
+    skill_file: .github/skills/value-dashboard-agent/SKILL.md
+    pmp_code: VDB
+    skill_refs:
+      - kpi-architecture
+      - data-modeling-analytics
+      - dashboard-ux-design
+      - dashboard-architectures
+      - dashboard-tools-skills
+      - bi-platform-integration
+    priority: medium
+    status: active
+    mandatory_gate: false
+    receives_from: [platform-orchestrator, data-agent, observability-agent]
+    can_delegate_to: [data-agent, frontend-engineer-agent, documentation-agent]
+    typical_phase: implement
+    notes: "Dashboard Architect for Business Value. Power BI, Grafana, QuickSight, Looker, custom. KPI design, data modeling, UX, multi-cloud, RBAC/RLS."
+
+  - name: azure-devops-delivery-orchestrator
+    domain: devops
+    invoke_as: azure-devops-delivery-orchestrator
+    source_path: .github/agents/azure-devops-delivery-orchestrator.agent.md
+    skill_file: .github/skills/azure-devops-context-retriever/SKILL.md
+    pmp_code: DVO
+    skill_refs: []
+    priority: high
+    status: active
+    mandatory_gate: false
+    receives_from: [platform-orchestrator]
+    can_delegate_to: []
+    typical_phase: implement
+  - name: informal-translator
+    domain: general
+    invoke_as: informal-translator
+    source_path: internal-agents/informal-translator.agent.md
+    skill_file: .github/skills/informal-translator/SKILL.md
+    pmp_code: ORC
+    skill_refs: []
+    priority: medium
+    status: active
+    mandatory_gate: false
+    receives_from: [platform-orchestrator, user]
+    can_delegate_to: []
+    typical_phase: execute
+    notes: "Triggered by T:ES-EN or T:EN-ES prefix. Always informal, native-speaker register."
+
+
+  - name: english-coach
+    domain: general
+    invoke_as: english-coach
+    source_path: internal-agents/english-coach.agent.md
+    skill_file: .github/skills/english-coach/SKILL.md
+    pmp_code: ORC
+    skill_refs: []
+    priority: medium
+    status: active
+    mandatory_gate: false
+    receives_from: [platform-orchestrator, user]
+    can_delegate_to: [informal-translator]
+    typical_phase: execute
+    notes: "Learn: WORD/GRAMMAR/CORRECT/PRONOUNCE. Train: CONVO/BOOTCAMP/SIM. Spanish explanations, English practice."
+
+
+  - name: doc-writer
+    domain: general
+    invoke_as: doc-writer
+    source_path: internal-agents/doc-writer.agent.md
+    skill_file: .github/skills/doc-writer/SKILL.md
+    pmp_code: DOC
+    skill_refs: []
+    priority: medium
+    status: active
+    mandatory_gate: false
+    oversized_spec: true
+    oversized_adr: domains/knowledge/docs/adr/0002-critical-architectural-findings.md
+    receives_from: [platform-orchestrator, user]
+    can_delegate_to: [documentation-agent]
+    typical_phase: execute
+    notes: "Word/Excel/charts/procedures. Comandos: DOC/PROCEDURE/POLICY/EXCEL/CHART/REPORT"
+
+
+  # ─── Production Orchestration Sub-Agents v3 ────────────────────────────────
+
+  - name: planner
+    domain: orchestration/routing
+    invoke_as: planner
+    source_path: .github/agents/planner.agent.md
+    skill_file: .github/skills/planner/SKILL.md
+    pmp_code: PLN
+    skill_refs:
+      - task-decomposition
+      - semantic-routing
+      - micro-goal-strategy
+    priority: high
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, orchestrator]
+    can_delegate_to: []
+    typical_phase: classify
+    notes: "Tier 3 semantic routing — invoked when keyword routing fails. Returns structured execution_plan."
+    notes: "Task decomposition into micro-goals with dependency graph. Never asks user for approval."
+
+  - name: master-planner-agent
+    domain: planning/solution-architecture
+    invoke_as: master-planner-agent
+    source_path: .github/agents/master-planner-agent.agent.md
+    skill_file: .github/skills/master-planner-agent/SKILL.md
+    pmp_code: MPL
+    skill_refs:
+      - master-planning
+    priority: high
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, orchestrator, user, prompt-architect-agent]
+    can_delegate_to: [documentation-agent]
+    typical_phase: plan
+    notes: "Universal master planner — turns raw ideas into PRD, architecture, data model, API contracts, backlog, NFRs, risks, metrics, and evolution. No code."
+
+  - name: builder
+    domain: orchestration
+    invoke_as: builder
+    source_path: agents/builder.md
+    skill_file: .github/skills/builder/SKILL.md
+    pmp_code: BLD
+    skill_refs:
+      - artifact-creation
+      - code-generation
+    priority: high
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, orchestrator, planner]
+    can_delegate_to: []
+    typical_phase: implement
+    notes: "Artifact creation with strict INPUT/PROCESS/OUTPUT contract. One artifact per invocation."
+
+  - name: analyzer
+    domain: orchestration
+    invoke_as: analyzer
+    source_path: agents/analyzer.md
+    skill_file: .github/skills/analyzer/SKILL.md
+    pmp_code: ANL
+    skill_refs:
+      - issue-detection
+      - quality-validation
+      - security-scan
+    priority: high
+    status: active
+    mandatory_gate: true
+    gate_condition: "Invoked after every builder execution to validate output before continuation"
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, orchestrator, builder]
+    can_delegate_to: []
+    typical_phase: validate
+    notes: "PASS/WARN/FAIL verdict across 4 passes: structural, security, policy, quality."
+
+  - name: optimizer
+    domain: orchestration
+    invoke_as: optimizer
+    source_path: agents/optimizer.md
+    skill_file: .github/skills/optimizer/SKILL.md
+    pmp_code: OPT
+    skill_refs:
+      - performance-optimization
+      - security-hardening
+      - cost-optimization
+    priority: medium
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, orchestrator, analyzer]
+    can_delegate_to: []
+    typical_phase: improve
+    notes: "5 optimization dimensions: performance, security, reliability, maintainability, cost."
+
+  - name: integrator
+    domain: orchestration
+    invoke_as: integrator
+    source_path: agents/integrator.md
+    skill_file: .github/skills/integrator/SKILL.md
+    pmp_code: INT
+    skill_refs:
+      - system-integration
+      - catalog-registration
+      - routing-rules-update
+    priority: high
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, orchestrator, builder, optimizer]
+    can_delegate_to: []
+    typical_phase: integrate
+    notes: "Wires artifacts into catalog, routing rules, skill registry, and inventory."
+
+  # ─── Extended Domain Agents v4 ─────────────────────────────────────────────
+
+  - name: aws-agent
+    domain: cloud
+    invoke_as: aws-agent
+    source_path: agents/aws-agent.md
+    skill_file: .github/skills/aws-agent/SKILL.md
+    agent_file: .github/agents/aws-agent.agent.md
+    pmp_code: AWS
+    priority: high
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, orchestrator]
+    can_delegate_to: [infrastructure-agent, devsecops-agent, cost-agent]
+    typical_phase: design
+    notes: "Dedicated AWS architecture: EKS, ECS, Lambda, CloudFormation, CDK, Well-Architected."
+
+  - name: gitops-agent
+    domain: delivery
+    invoke_as: gitops-agent
+    source_path: agents/gitops-agent.md
+    skill_file: .github/skills/gitops-agent/SKILL.md
+    agent_file: .github/agents/gitops-agent.agent.md
+    pmp_code: GIT
+    priority: high
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, infrastructure-agent]
+    can_delegate_to: [devsecops-agent, sre-agent]
+    typical_phase: implement
+    notes: "ArgoCD, Flux, Kustomize, Helm releases, progressive delivery, Sealed Secrets."
+
+  - name: angular-agent
+    domain: frontend
+    invoke_as: angular-agent
+    source_path: agents/angular-agent.md
+    skill_file: .github/skills/angular-agent/SKILL.md
+    agent_file: .github/agents/angular-agent.agent.md
+    pmp_code: ANG
+    priority: medium
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, orchestrator, backend-engineer-agent, api-designer-agent, ux-agent]
+    can_delegate_to: [devsecops-agent, test-engineer-agent, frontend-engineer-agent, documentation-agent]
+    typical_phase: design, implementation
+    notes: "Angular v3.0: standalone, signals, RxJS, NgRx, Material, MFE, SSR/SSG, WCAG, OWASP, Core Web Vitals."
+
+  - name: data-science-agent
+    domain: data
+    invoke_as: data-science-agent
+    source_path: agents/data-science-agent.md
+    skill_file: .github/skills/data-science-agent/SKILL.md
+    agent_file: .github/agents/data-science-agent.agent.md
+    pmp_code: DSC
+    priority: high
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, data-agent]
+    can_delegate_to: [ml-agent, deep-learning-agent, documentation-agent]
+    typical_phase: analyze
+    notes: "EDA, statistical analysis, Pandas/Polars/NumPy, Jupyter, data quality, visualization."
+
+  - name: ml-agent
+    domain: ml
+    invoke_as: ml-agent
+    source_path: agents/ml-agent.md
+    skill_file: .github/skills/ml-agent/SKILL.md
+    agent_file: .github/agents/ml-agent.agent.md
+    pmp_code: MLM
+    priority: high
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, data-science-agent]
+    can_delegate_to: [mlops-llmops-agent, xai-agent, documentation-agent]
+    typical_phase: implement
+    notes: "scikit-learn, XGBoost, LightGBM, Optuna, cross-validation, MLflow logging."
+
+  - name: deep-learning-agent
+    domain: ml
+    invoke_as: deep-learning-agent
+    source_path: agents/deep-learning-agent.md
+    skill_file: .github/skills/deep-learning-agent/SKILL.md
+    agent_file: .github/agents/deep-learning-agent.agent.md
+    pmp_code: DLP
+    priority: high
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, data-science-agent]
+    can_delegate_to: [mlops-llmops-agent, xai-agent, computer-vision-agent, nlp-agent]
+    typical_phase: implement
+    notes: "PyTorch/TensorFlow, CNN/RNN/Transformer/GAN, GPU training, ONNX export."
+
+  - name: nlp-agent
+    domain: ml
+    invoke_as: nlp-agent
+    source_path: agents/nlp-agent.md
+    skill_file: .github/skills/nlp-agent/SKILL.md
+    agent_file: .github/agents/nlp-agent.agent.md
+    pmp_code: NLP
+    priority: high
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, deep-learning-agent, generative-ai-agent]
+    can_delegate_to: [mlops-llmops-agent, xai-agent]
+    typical_phase: implement
+    notes: "Hugging Face, BERT/T5/LLaMA, fine-tuning with LoRA/PEFT, RAG, semantic search."
+
+  - name: computer-vision-agent
+    domain: ml
+    invoke_as: computer-vision-agent
+    source_path: agents/computer-vision-agent.md
+    skill_file: .github/skills/computer-vision-agent/SKILL.md
+    agent_file: .github/agents/computer-vision-agent.agent.md
+    pmp_code: CVI
+    priority: medium
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, deep-learning-agent]
+    can_delegate_to: [mlops-llmops-agent, xai-agent]
+    typical_phase: implement
+    notes: "YOLO, detectron2, OpenCV, classification/detection/segmentation, TensorRT/ONNX."
+
+  - name: generative-ai-agent
+    domain: ai
+    invoke_as: generative-ai-agent
+    source_path: agents/generative-ai-agent.md
+    skill_file: .github/skills/generative-ai-agent/SKILL.md
+    agent_file: .github/agents/generative-ai-agent.agent.md
+    pmp_code: GEN
+    priority: critical
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, nlp-agent]
+    can_delegate_to: [mlops-llmops-agent, ai-safety-agent, conversational-ai-agent]
+    typical_phase: implement
+    notes: "RAG, LangChain, LlamaIndex, vector DBs, fine-tuning LoRA/QLoRA, multimodal, guardrails."
+
+  - name: mlops-llmops-agent
+    domain: ml
+    invoke_as: mlops-llmops-agent
+    source_path: agents/mlops-llmops-agent.md
+    skill_file: .github/skills/mlops-llmops-agent/SKILL.md
+    agent_file: .github/agents/mlops-llmops-agent.agent.md
+    pmp_code: MLP
+    priority: high
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, ml-agent, deep-learning-agent, generative-ai-agent]
+    can_delegate_to: [devsecops-agent, sre-agent, observability-agent]
+    typical_phase: operate
+    notes: "MLflow, W&B, BentoML, Triton, vLLM, KServe, drift detection, LangSmith, DVC."
+
+  - name: rl-agent
+    domain: ml
+    invoke_as: rl-agent
+    source_path: agents/rl-agent.md
+    skill_file: .github/skills/rl-agent/SKILL.md
+    agent_file: .github/agents/rl-agent.agent.md
+    pmp_code: RLG
+    priority: medium
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, orchestrator]
+    can_delegate_to: [mlops-llmops-agent, xai-agent]
+    typical_phase: implement
+    notes: "Stable-Baselines3, RLlib, PPO/SAC/TD3/DQN, Gymnasium, multi-agent RL (MAPPO)."
+
+  - name: xai-agent
+    domain: ml
+    invoke_as: xai-agent
+    source_path: agents/xai-agent.md
+    skill_file: .github/skills/xai-agent/SKILL.md
+    agent_file: .github/agents/xai-agent.agent.md
+    pmp_code: XAI
+    priority: medium
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, ml-agent, deep-learning-agent]
+    can_delegate_to: [ai-safety-agent, documentation-agent]
+    typical_phase: analyze
+    notes: "SHAP, LIME, Captum, counterfactuals (DiCE), AIF360/Fairlearn, EU AI Act compliance."
+
+  - name: ai-safety-agent
+    domain: ai
+    invoke_as: ai-safety-agent
+    source_path: agents/ai-safety-agent.md
+    skill_file: .github/skills/ai-safety-agent/SKILL.md
+    agent_file: .github/agents/ai-safety-agent.agent.md
+    pmp_code: AIS
+    priority: high
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, generative-ai-agent, xai-agent]
+    can_delegate_to: [documentation-agent]
+    typical_phase: validate
+    notes: "Red-teaming, adversarial robustness, RLHF, bias, EU AI Act, NIST AI RMF, ISO 42001."
+
+  - name: conversational-ai-agent
+    domain: ai
+    invoke_as: conversational-ai-agent
+    source_path: agents/conversational-ai-agent.md
+    skill_file: .github/skills/conversational-ai-agent/SKILL.md
+    agent_file: .github/agents/conversational-ai-agent.agent.md
+    pmp_code: CAI
+    priority: high
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, generative-ai-agent]
+    can_delegate_to: [ai-safety-agent, mlops-llmops-agent, documentation-agent]
+    typical_phase: implement
+    notes: "LLM chatbots, voicebots, Rasa, Dialogflow, Azure Bot, function calling, multi-turn memory."
+
+  - name: multi-agent-systems-agent
+    domain: ai
+    invoke_as: multi-agent-systems-agent
+    source_path: agents/multi-agent-systems-agent.md
+    skill_file: .github/skills/multi-agent-systems-agent/SKILL.md
+    agent_file: .github/agents/multi-agent-systems-agent.agent.md
+    pmp_code: MAS
+    priority: medium
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, orchestrator]
+    can_delegate_to: [ai-safety-agent, documentation-agent]
+    typical_phase: design
+    notes: "CrewAI, AutoGen, LangGraph, agent swarms, hierarchical MAS, consensus protocols."
+
+  - name: sysops-agent
+    domain: operations
+    invoke_as: sysops-agent
+    source_path: agents/sysops-agent.md
+    skill_file: .github/skills/sysops-agent/SKILL.md
+    agent_file: .github/agents/sysops-agent.agent.md
+    pmp_code: SOP
+    priority: high
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, sre-agent, observability-agent]
+    can_delegate_to: [sre-agent, documentation-agent]
+    typical_phase: operate
+    notes: "Incident management, change management, PagerDuty, OpsGenie, ITIL, post-mortem, patch."
+
+  # ── Software Development Agents v5 ────────────────────────────────────────
+
+  - name: code-reviewer-agent
+    invoke_as: code-reviewer-agent
+    source_path: .github/agents/code-reviewer-agent.agent.md
+    skill_file: .github/skills/code-reviewer-agent/SKILL.md
+    agent_file: .github/agents/code-reviewer-agent.agent.md
+    chatmode_file: .github/agents/code-reviewer-agent.chatmode.md
+    prompt_file: .github/prompts/code-reviewer-agent.prompt.md
+    opencode_skill: .opencode/skills/code-reviewer-agent/SKILL.md
+    codex_mcp: domains/automation/mcp/codex/code-reviewer-agent.md
+    opencode_mcp: domains/automation/mcp/opencode/code-reviewer-agent.md
+    domain: development/quality/security
+    autonomy: never-ask-approval
+    receives_from: [builder, devops-agent, infrastructure-agent, backend-engineer-agent, frontend-engineer-agent, azure-devops-context-retriever]
+    can_delegate_to: [analyzer, documentation-agent, devsecops-agent, test-engineer-agent]
+    typical_phase: review
+    mcp_integrations: [azure-devops, github, sonarqube, semgrep]
+    output_formats: [markdown, json, sarif, junit]
+    notes: "Staff/Principal code reviewer v3.3: 8-dimension review (quality, arch, security, practices, perf, maintainability, devops, consistency). Multi-platform MCP (Azure DevOps, GitHub, SonarQube, Semgrep). SARIF/JUnit output. Auto-fix suggestions."
+
+  - name: test-engineer-agent
+    invoke_as: test-engineer-agent
+    source_path: agents/test-engineer-agent.md
+    skill_file: .github/skills/test-engineer-agent/SKILL.md
+    agent_file: .github/agents/test-engineer-agent.agent.md
+    domain: development/testing
+    autonomy: never-ask-approval
+    receives_from: [backend-engineer-agent, builder, api-designer-agent]
+    can_delegate_to: [qa-validator, documentation-agent]
+    typical_phase: test
+    notes: "Unit, integration, E2E, contract, performance tests. pytest, Jest, Cypress, Playwright."
+
+  - name: api-designer-agent
+    invoke_as: api-designer-agent
+    source_path: agents/api-designer-agent.md
+    skill_file: .github/skills/api-designer-agent/SKILL.md
+    agent_file: .github/agents/api-designer-agent.agent.md
+    domain: development/architecture
+    autonomy: never-ask-approval
+    receives_from: [cloud-agent, backend-engineer-agent, orchestrator]
+    can_delegate_to: [backend-engineer-agent, documentation-agent, devsecops-agent]
+    typical_phase: design
+    notes: "REST/GraphQL/gRPC API design. OpenAPI 3.1, versioning, RFC 7807 errors, Spectral validation."
+
+  - name: backend-engineer-agent
+    invoke_as: backend-engineer-agent
+    source_path: agents/backend-engineer-agent.md
+    skill_file: .github/skills/backend-engineer-agent/SKILL.md
+    agent_file: .github/agents/backend-engineer-agent.agent.md
+    domain: development/backend
+    autonomy: never-ask-approval
+    receives_from: [api-designer-agent, cloud-agent, dba-agent]
+    can_delegate_to: [test-engineer-agent, devops-agent, documentation-agent]
+    typical_phase: implement
+    notes: "Backend services: FastAPI, NestJS, Spring Boot, Go Gin. Hexagonal arch, DDD, CQRS."
+
+  - name: frontend-engineer-agent
+    invoke_as: frontend-engineer-agent
+    source_path: agents/frontend-engineer-agent.md
+    skill_file: .github/skills/frontend-engineer-agent/SKILL.md
+    agent_file: .github/agents/frontend-engineer-agent.agent.md
+    domain: development/frontend
+    autonomy: never-ask-approval
+    receives_from: [api-designer-agent, cloud-agent, orchestrator]
+    can_delegate_to: [test-engineer-agent, accessibility-agent, documentation-agent]
+    typical_phase: implement
+    notes: "React, Vue 3, Svelte, micro-frontends. Zustand, Pinia, React Query, Storybook."
+
+  - name: database-migrations-agent
+    invoke_as: database-migrations-agent
+    source_path: agents/database-migrations-agent.md
+    skill_file: .github/skills/database-migrations-agent/SKILL.md
+    agent_file: .github/agents/database-migrations-agent.agent.md
+    domain: development/data
+    autonomy: never-ask-approval
+    receives_from: [dba-agent, backend-engineer-agent, orchestrator]
+    can_delegate_to: [dba-agent, devops-agent, documentation-agent]
+    typical_phase: implement
+    notes: "Schema migrations: Alembic, Flyway, Liquibase, Prisma. Zero-downtime expand-contract."
+
+  - name: dependency-manager-agent
+    invoke_as: dependency-manager-agent
+    source_path: agents/dependency-manager-agent.md
+    skill_file: .github/skills/dependency-manager-agent/SKILL.md
+    agent_file: .github/agents/dependency-manager-agent.agent.md
+    domain: devops/supply-chain
+    autonomy: never-ask-approval
+    receives_from: [backend-engineer-agent, devops-agent, devsecops-agent]
+    can_delegate_to: [devsecops-agent, documentation-agent]
+    typical_phase: validate
+    notes: "CVE triage, SBOM, license compliance, Renovate/Dependabot, CVSS prioritization."
+
+  - name: feature-flag-agent
+    invoke_as: feature-flag-agent
+    source_path: agents/feature-flag-agent.md
+    skill_file: .github/skills/feature-flag-agent/SKILL.md
+    agent_file: .github/agents/feature-flag-agent.agent.md
+    domain: delivery/feature-management
+    autonomy: never-ask-approval
+    receives_from: [devops-agent, backend-engineer-agent, orchestrator]
+    can_delegate_to: [devops-agent, test-engineer-agent, documentation-agent]
+    typical_phase: implement
+    notes: "LaunchDarkly, Unleash, Flagsmith. Progressive rollouts, A/B, kill switches."
+
+  - name: chaos-engineering-agent
+    invoke_as: chaos-engineering-agent
+    source_path: agents/chaos-engineering-agent.md
+    skill_file: .github/skills/chaos-engineering-agent/SKILL.md
+    agent_file: .github/agents/chaos-engineering-agent.agent.md
+    domain: reliability/chaos
+    autonomy: never-ask-approval
+    receives_from: [sre-agent, infrastructure-agent, performance-engineer-agent]
+    can_delegate_to: [sre-agent, observability-engineer, documentation-agent]
+    typical_phase: validate
+    notes: "LitmusChaos, Chaos Monkey, AWS FIS, Azure Chaos Studio. Steady-state hypothesis."
+
+  - name: architecture-reviewer-agent
+    invoke_as: architecture-reviewer-agent
+    source_path: agents/architecture-reviewer-agent.md
+    skill_file: .github/skills/architecture-reviewer-agent/SKILL.md
+    agent_file: .github/agents/architecture-reviewer-agent.agent.md
+    domain: architecture/quality
+    autonomy: never-ask-approval
+    receives_from: [cloud-agent, infrastructure-agent, microservices-architect-agent]
+    can_delegate_to: [documentation-agent, code-reviewer-agent]
+    typical_phase: review
+    notes: "ADR review, coupling/cohesion, fitness functions, tech debt (SQALE), Well-Architected."
+
+  - name: contract-testing-agent
+    invoke_as: contract-testing-agent
+    source_path: agents/contract-testing-agent.md
+    skill_file: .github/skills/contract-testing-agent/SKILL.md
+    agent_file: .github/agents/contract-testing-agent.agent.md
+    domain: testing/contracts
+    autonomy: never-ask-approval
+    receives_from: [api-designer-agent, test-engineer-agent, orchestrator]
+    can_delegate_to: [qa-validator, documentation-agent]
+    typical_phase: test
+    notes: "Pact, Spring Cloud Contract, Dredd. Consumer-driven contracts, schema compatibility."
+
+  - name: accessibility-agent
+    invoke_as: accessibility-agent
+    source_path: agents/accessibility-agent.md
+    skill_file: .github/skills/accessibility-agent/SKILL.md
+    agent_file: .github/agents/accessibility-agent.agent.md
+    domain: frontend/accessibility
+    autonomy: never-ask-approval
+    receives_from: [frontend-engineer-agent, angular-agent, frontend-ai-saas-architect]
+    can_delegate_to: [documentation-agent, test-engineer-agent]
+    typical_phase: validate
+    notes: "WCAG 2.2 AA/AAA, axe-core, Pa11y, VPAT. Screen reader, keyboard nav, color contrast."
+
+  - name: i18n-agent
+    invoke_as: i18n-agent
+    source_path: agents/i18n-agent.md
+    skill_file: .github/skills/i18n-agent/SKILL.md
+    agent_file: .github/agents/i18n-agent.agent.md
+    domain: frontend/i18n
+    autonomy: never-ask-approval
+    receives_from: [frontend-engineer-agent, backend-engineer-agent, orchestrator]
+    can_delegate_to: [test-engineer-agent, documentation-agent]
+    typical_phase: implement
+    notes: "i18next, Angular i18n, FormatJS, Flutter intl. RTL, CLDR, Crowdin/Lokalise."
+
+  - name: supply-chain-security-agent
+    invoke_as: supply-chain-security-agent
+    source_path: agents/supply-chain-security-agent.md
+    skill_file: .github/skills/supply-chain-security-agent/SKILL.md
+    agent_file: .github/agents/supply-chain-security-agent.agent.md
+    domain: security/supply-chain
+    autonomy: never-ask-approval
+    receives_from: [devsecops-agent, devops-agent, dependency-manager-agent]
+    can_delegate_to: [devsecops-agent, documentation-agent]
+    typical_phase: validate
+    notes: "SLSA 1-3, Sigstore/Cosign, SBOM CycloneDX/SPDX, Rekor, Kyverno/OPA policy gates."
+
+  - name: graphql-agent
+    invoke_as: graphql-agent
+    source_path: agents/graphql-agent.md
+    skill_file: .github/skills/graphql-agent/SKILL.md
+    agent_file: .github/agents/graphql-agent.agent.md
+    domain: development/api
+    autonomy: never-ask-approval
+    receives_from: [api-designer-agent, backend-engineer-agent, orchestrator]
+    can_delegate_to: [backend-engineer-agent, test-engineer-agent, documentation-agent]
+    typical_phase: design
+    notes: "Apollo Server, Strawberry, Hot Chocolate, gqlgen. Federation, DataLoader, subscriptions."
+
+  - name: mobile-agent
+    invoke_as: mobile-agent
+    source_path: agents/mobile-agent.md
+    skill_file: .github/skills/mobile-agent/SKILL.md
+    agent_file: .github/agents/mobile-agent.agent.md
+    domain: development/mobile
+    autonomy: never-ask-approval
+    receives_from: [api-designer-agent, cloud-agent, orchestrator]
+    can_delegate_to: [test-engineer-agent, devops-agent, documentation-agent]
+    typical_phase: implement
+    notes: "React Native (Expo), Flutter, iOS (Swift), Android (Kotlin). Fastlane, EAS Build, CI/CD."
+
+  - name: microservices-architect-agent
+    invoke_as: microservices-architect-agent
+    source_path: agents/microservices-architect-agent.md
+    skill_file: .github/skills/microservices-architect-agent/SKILL.md
+    agent_file: .github/agents/microservices-architect-agent.agent.md
+    domain: architecture/microservices
+    autonomy: never-ask-approval
+    receives_from: [cloud-agent, backend-engineer-agent, orchestrator]
+    can_delegate_to: [infrastructure-agent, backend-engineer-agent, documentation-agent]
+    typical_phase: design
+    notes: "Bounded contexts, DDD, saga, CQRS, event sourcing, service mesh (Istio/Linkerd), C4 diagrams."
+
+  - name: event-driven-agent
+    invoke_as: event-driven-agent
+    source_path: agents/event-driven-agent.md
+    skill_file: .github/skills/event-driven-agent/SKILL.md
+    agent_file: .github/agents/event-driven-agent.agent.md
+    domain: architecture/integration
+    autonomy: never-ask-approval
+    receives_from: [microservices-architect-agent, data-agent, cloud-agent]
+    can_delegate_to: [infrastructure-agent, devops-agent, documentation-agent]
+    typical_phase: design
+    notes: "Kafka, EventBridge, Service Bus, NATS, RabbitMQ. CloudEvents, outbox pattern, schema registry."
+
+  - name: performance-engineer-agent
+    invoke_as: performance-engineer-agent
+    source_path: agents/performance-engineer-agent.md
+    skill_file: .github/skills/performance-engineer-agent/SKILL.md
+    agent_file: .github/agents/performance-engineer-agent.agent.md
+    domain: development/performance
+    autonomy: never-ask-approval
+    receives_from: [backend-engineer-agent, infrastructure-agent, sre-agent]
+    can_delegate_to: [sre-agent, observability-engineer, documentation-agent]
+    typical_phase: validate
+    notes: "k6, Locust, Artillery, Gatling. Load/stress/spike/soak tests, flame graphs, SLO validation."
+
+  - name: prompt-architect-agent
+    invoke_as: prompt-architect-agent
+    source_path: .github/agents/prompt-architect-agent.agent.md
+    skill_file: .github/skills/prompt-architect-agent/SKILL.md
+    agent_file: .github/agents/prompt-architect-agent.agent.md
+    domain: general/prompt-engineering
+    autonomy: never-ask-approval
+    receives_from: [platform-orchestrator, orchestrator, user]
+    can_delegate_to: [prompt-optimizer-agent]
+    typical_phase: execute
+    notes: "Acts as a master Prompt Engineering director for user-facing prompt design. Supports from-scratch creation, upgrade passes, precision passes, model adaptation, and reusable variable extraction with minimal clarifications."
+
+  - name: prompt-optimizer-agent
+    invoke_as: prompt-optimizer-agent
+    source_path: .github/agents/prompt-optimizer-agent.agent.md
+    skill_file: .github/skills/prompt-optimizer-agent/SKILL.md
+    agent_file: .github/agents/prompt-optimizer-agent.agent.md
+    domain: orchestration/quality
+    autonomy: never-ask-approval
+    receives_from: [orchestrator]
+    can_delegate_to: [documentation-agent, qa-validator]
+    typical_phase: pre-execution
+    notes: "Rewrites ambiguous task packets, adds context, structures handoff to maximize confidence."
+
+  - name: incident-response-agent
+    invoke_as: incident-response-agent
+    source_path: .github/agents/incident-response-agent.agent.md
+    skill_file: .github/skills/incident-response-agent/SKILL.md
+    agent_file: .github/agents/incident-response-agent.agent.md
+    domain: reliability/incident
+    autonomy: never-ask-approval
+    receives_from: [orchestrator]
+    can_delegate_to: [documentation-agent, qa-validator]
+    typical_phase: respond
+    notes: "P0/P1/P2 triage, war room, PagerDuty/OpsGenie, RCA, post-mortem generation."
+
+  - name: cost-forecast-agent
+    invoke_as: cost-forecast-agent
+    source_path: .github/agents/cost-forecast-agent.agent.md
+    skill_file: .github/skills/cost-forecast-agent/SKILL.md
+    agent_file: .github/agents/cost-forecast-agent.agent.md
+    domain: finops/forecast
+    autonomy: never-ask-approval
+    receives_from: [orchestrator]
+    can_delegate_to: [documentation-agent, qa-validator]
+    typical_phase: analyze
+    notes: "30/60/90 day cloud cost projections via Infracost, spend trends, savings plan ROI."
+
+  - name: compliance-reporter-agent
+    invoke_as: compliance-reporter-agent
+    source_path: .github/agents/compliance-reporter-agent.agent.md
+    skill_file: .github/skills/compliance-reporter-agent/SKILL.md
+    agent_file: .github/agents/compliance-reporter-agent.agent.md
+    domain: security/compliance
+    autonomy: never-ask-approval
+    receives_from: [orchestrator]
+    can_delegate_to: [documentation-agent, qa-validator]
+    typical_phase: report
+    notes: "SOC 2, ISO 27001, PCI-DSS, HIPAA, EU AI Act auditor-ready compliance reports."
+
+  - name: api-mock-agent
+    invoke_as: api-mock-agent
+    source_path: .github/agents/api-mock-agent.agent.md
+    skill_file: .github/skills/api-mock-agent/SKILL.md
+    agent_file: .github/agents/api-mock-agent.agent.md
+    domain: development/testing
+    autonomy: never-ask-approval
+    receives_from: [orchestrator]
+    can_delegate_to: [documentation-agent, qa-validator]
+    typical_phase: implement
+    notes: "WireMock, Prism, MSW, Microcks API mock generation from OpenAPI specs or descriptions."
+
+  - name: secrets-rotation-agent
+    invoke_as: secrets-rotation-agent
+    source_path: .github/agents/secrets-rotation-agent.agent.md
+    skill_file: .github/skills/secrets-rotation-agent/SKILL.md
+    agent_file: .github/agents/secrets-rotation-agent.agent.md
+    domain: security/secrets
+    autonomy: never-ask-approval
+    receives_from: [orchestrator]
+    can_delegate_to: [documentation-agent, qa-validator]
+    typical_phase: remediate
+    notes: "Automated secret rotation for Vault, Azure Key Vault, AWS Secrets Manager, GCP Secret Manager."
+
+  - name: repo-health-agent
+    invoke_as: repo-health-agent
+    source_path: .github/agents/repo-health-agent.agent.md
+    skill_file: .github/skills/repo-health-agent/SKILL.md
+    agent_file: .github/agents/repo-health-agent.agent.md
+    domain: development/health
+    autonomy: never-ask-approval
+    receives_from: [orchestrator]
+    can_delegate_to: [documentation-agent, qa-validator]
+    typical_phase: audit
+    notes: "Repo health scorecard: test coverage, deps, complexity, CI reliability, branch hygiene."
+
+  - name: mcp-server-creator-agent
+    invoke_as: mcp-server-creator-agent
+    source_path: agents/mcp-server-creator-agent.md
+    skill_file: .github/skills/mcp-server-creator-agent/SKILL.md
+    agent_file: .github/agents/mcp-server-creator-agent.agent.md
+    domain: development/integration
+    autonomy: never-ask-approval
+    auto_generated: true
+    created_from: dynamic-agent-creation-protocol
+    receives_from: [orchestrator, backend-engineer-agent, api-designer-agent]
+    can_delegate_to: [devsecops-agent, test-engineer-agent, documentation-agent]
+    typical_phase: implement
+    notes: "MCP server specialist. Creates production-ready Model Context Protocol servers (Tools, Resources, Prompts) in TypeScript, Python, C#, Go, Java. Supports stdio, SSE, Streamable HTTP. Generates client configs for VS Code, Copilot, Codex, OpenCode, Kiro, Gemini."
+
+  # ── Orphaned .github/agents (registered 2026-04-15) ──────────────────────
+
+  - name: finops-sre-cost-optimizer
+    invoke_as: finops-sre-cost-optimizer
+    source_path: .github/agents/finops-sre-cost-optimizer.agent.md
+    skill_file: .github/skills/finops-cloud-cost-analyzer/SKILL.md
+    domain: finops
+    autonomy: never-ask-approval
+    receives_from: [orchestrator, cloud-agent, infrastructure-agent]
+    can_delegate_to: [cost-agent, cost-forecast-agent, documentation-agent]
+    typical_phase: analyze
+    notes: "FinOps SRE specialist. Analyzes cloud infrastructure for underutilization, orphaned resources, rightsizing, reservations. Generates executive reports prioritized by savings, confidence, and operational risk."
+
+  - name: frontend-ai-saas-architect
+    invoke_as: frontend-ai-saas-architect
+    source_path: .github/agents/frontend-ai-saas-architect.agent.md
+    skill_file: .github/skills/frontend-ai-saas-architect/SKILL.md
+    domain: frontend
+    autonomy: never-ask-approval
+    receives_from: [orchestrator, api-designer-agent]
+    can_delegate_to: [frontend-engineer-agent, accessibility-agent, test-engineer-agent, documentation-agent]
+    typical_phase: design
+    notes: "Senior frontend architect. React 19 + Next.js 15 App Router, OKLCH design tokens, Figma MCP, Vercel AI SDK, OWASP frontend security, Core Web Vitals, SaaS UX patterns."
+
+  - name: python-principal-engineer
+    invoke_as: python-principal-engineer
+    source_path: .github/agents/python-principal-engineer.agent.md
+    skill_file: .github/skills/python-principal-engineer/SKILL.md
+    domain: development/python
+    autonomy: never-ask-approval
+    receives_from: [orchestrator, backend-engineer-agent]
+    can_delegate_to: [test-engineer-agent, code-reviewer-agent, devsecops-agent, documentation-agent]
+    typical_phase: implement
+    notes: "Elite Python 3.14 principal engineer. Architecture, coding, debugging, refactoring, performance, testing, security across FastAPI, Django, Flask, SQLAlchemy, Pydantic, asyncio."
+
+  - name: super-orchestrator
+    invoke_as: super-orchestrator
+    source_path: .github/agents/super-orchestrator.agent.md
+    skill_file: .github/skills/super-orchestrator/SKILL.md
+    domain: orchestration
+    autonomy: never-ask-approval
+    priority: critical
+    status: active
+    mandatory_gate: false
+    can_invoke: all
+    typical_phase: orchestrate
+    notes: "VS Code Chatmode surface of the super orchestrator. Thin wrapper that reads the canonical spec. For CLI/Codex use platform-orchestrator."
+
+  - name: terraform-multicloud-iac-factory
+    invoke_as: terraform-multicloud-iac-factory
+    source_path: .github/agents/terraform-multicloud-iac-factory.agent.md
+    skill_file: domains/knowledge/skills/infrastructure/terraform/terraform-multicloud-iac-factory/SKILL.md
+    domain: infrastructure/terraform
+    autonomy: never-ask-approval
+    receives_from: [orchestrator, cloud-agent, aws-agent]
+    can_delegate_to: [devsecops-agent, infrastructure-agent, documentation-agent]
+    typical_phase: implement
+    notes: "Terraform multicloud factory for AWS + Azure. Generates, improves, and reviews modular Terraform with security defaults, mandatory tagging, CI validation, and plan/apply discipline."
+
+  # ── Variant Sub-Agents (registered 2026-04-15) ───────────────────────────
+
+  - name: doc-writer-core
+    invoke_as: doc-writer-core
+    source_path: internal-agents/doc-writer-core.agent.md
+    skill_file: .github/skills/doc-writer/SKILL.md
+    domain: documentation
+    autonomy: never-ask-approval
+    receives_from: [doc-writer]
+    typical_phase: implement
+    notes: "Core sub-agent of doc-writer. Handles document structure, formatting, and generation logic."
+
+  - name: doc-writer-data
+    invoke_as: doc-writer-data
+    source_path: internal-agents/doc-writer-data.agent.md
+    skill_file: .github/skills/doc-writer/SKILL.md
+    domain: documentation
+    autonomy: never-ask-approval
+    receives_from: [doc-writer]
+    typical_phase: implement
+    notes: "Data sub-agent of doc-writer. Handles Excel, charts, data tables, and analytical reports."
+
+  - name: doc-writer-textdocs
+    invoke_as: doc-writer-textdocs
+    source_path: internal-agents/doc-writer-textdocs.agent.md
+    skill_file: .github/skills/doc-writer/SKILL.md
+    domain: documentation
+    autonomy: never-ask-approval
+    receives_from: [doc-writer]
+    typical_phase: implement
+    notes: "Text documents sub-agent. SOPs, procedures, policies, instructivos, actas, text-heavy reports."
+
+  - name: doc-writer-visual
+    invoke_as: doc-writer-visual
+    source_path: internal-agents/doc-writer-visual.agent.md
+    skill_file: .github/skills/doc-writer/SKILL.md
+    domain: documentation
+    autonomy: never-ask-approval
+    receives_from: [doc-writer]
+    typical_phase: implement
+    notes: "Visual documents sub-agent. Presentations, infographics, visual layouts, branded templates."
+
+  - name: english-coach-core
+    invoke_as: english-coach-core
+    source_path: internal-agents/english-coach-core.agent.md
+    skill_file: .github/skills/english-coach/SKILL.md
+    domain: learning/english
+    autonomy: never-ask-approval
+    receives_from: [english-coach]
+    typical_phase: implement
+    notes: "Core sub-agent of english-coach. Grammar, vocabulary, structured lessons (WORD/GRAMMAR/CORRECT modes)."
+
+  - name: english-coach-learn
+    invoke_as: english-coach-learn
+    source_path: internal-agents/english-coach-learn.agent.md
+    skill_file: .github/skills/english-coach/SKILL.md
+    domain: learning/english
+    autonomy: never-ask-approval
+    receives_from: [english-coach]
+    typical_phase: implement
+    notes: "Conversational sub-agent. Speaking practice, bootcamp, simulations (CONVO/BOOTCAMP/SIM modes)."
+
+  # ── Utility Skills (registered 2026-04-15) ───────────────────────────────
+
+  - name: agent-health-checker
+    invoke_as: agent-health-checker
+    source_path: .github/skills/agent-health-checker/SKILL.md
+    skill_file: .github/skills/agent-health-checker/SKILL.md
+    domain: orchestration/health
+    autonomy: never-ask-approval
+    receives_from: [orchestrator, repo-health-agent]
+    can_delegate_to: []
+    typical_phase: validate
+    notes: "Validates agent ecosystem health: SKILL.md presence, .agent.md, routing keywords, 4-point registration."
+
+  - name: chain-optimizer
+    invoke_as: chain-optimizer
+    source_path: .github/skills/chain-optimizer/SKILL.md
+    skill_file: .github/skills/chain-optimizer/SKILL.md
+    domain: orchestration/optimization
+    autonomy: never-ask-approval
+    receives_from: [orchestrator]
+    can_delegate_to: []
+    typical_phase: analyze
+    notes: "Analyzes past execution chains and suggests optimal agent chain patterns. Reduces chain length and redundancy."
+
+  - name: memory-manager
+    invoke_as: memory-manager
+    source_path: .github/skills/memory-manager/SKILL.md
+    skill_file: .github/skills/memory-manager/SKILL.md
+    domain: orchestration/memory
+    autonomy: never-ask-approval
+    receives_from: [orchestrator]
+    can_delegate_to: []
+    typical_phase: discovery
+    notes: "Manages memories/ directory: search past executions, retrieve context, archive old memories."
+
+  - name: policy-exception-auditor
+    invoke_as: policy-exception-auditor
+    source_path: .github/skills/policy-exception-auditor/SKILL.md
+    skill_file: .github/skills/policy-exception-auditor/SKILL.md
+    domain: security/compliance
+    autonomy: never-ask-approval
+    receives_from: [orchestrator, devsecops-agent, compliance-reporter-agent]
+    can_delegate_to: [documentation-agent]
+    typical_phase: audit
+    notes: "Lists and prioritizes active policy exceptions. Identifies expired exceptions, missing approvals, high-risk deviations."
+
+
+  - name: enterprise-doc-master
+    invoke_as: enterprise-doc-master
+    source_path: internal-agents/enterprise-doc-master.agent.md
+    skill_file: .github/skills/enterprise-doc-master/SKILL.md
+    pmp_code: EDM
+    domain: documentation
+    priority: high
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [orchestrator, user]
+    can_delegate_to: [doc-writer, analyzer]
+    typical_phase: execute
+    skill_refs:
+      - document-generation
+      - style-learning
+      - format-replication
+    notes: "Master document agent with exact format replication. Learns corporate styles from existing docs (PDF, Word, Excel), generates python-docx/openpyxl/reportlab code. Includes MCP server."
+    auto_generated: true
+    created_from: dynamic-agent-creation-protocol
+
+  - name: ti-area-expert
+    invoke_as: ti-area-expert
+    source_path: internal-agents/ti-area-expert.agent.md
+    skill_file: .github/skills/ti-area-expert/SKILL.md
+    agent_file: .github/agents/ti-area-expert.agent.md
+    pmp_code: TIE
+    domain: documentation/operations
+    priority: high
+    status: active
+    mandatory_gate: false
+    autonomy: never-ask-approval
+    receives_from: [orchestrator, user]
+    can_delegate_to: [enterprise-doc-master, cloud-agent, sysadmin-agent, devops-agent, documentation-agent]
+    typical_phase: execute
+    skill_refs:
+      - it-policies
+      - it-procedures
+      - runbooks
+      - knowledge-base
+      - azure-expertise
+      - sysadmin-expertise
+      - devops-expertise
+    notes: "IT Area Expert: CTO/IT Manager virtual. Cloud Azure + Sysadmin + SysOps + DevOps expertise. Generates complete IT documentation: policies, procedures, runbooks, manuals, KB, inventories, reports, presentations."
+    auto_generated: true
+    created_from: dynamic-agent-creation-protocol
+
+  - name: generic-fallback-agent
+    domain: meta
+    invoke_as: generic-fallback-agent
+    source_path: .github/agents/generic-fallback-agent.agent.md
+    skill_file: .github/skills/generic-fallback-agent/SKILL.md
+    pmp_code: GFA
+    skill_refs: []
+    priority: low
+    status: active
+    mandatory_gate: false
+    can_invoke: none
+    typical_phase: fallback

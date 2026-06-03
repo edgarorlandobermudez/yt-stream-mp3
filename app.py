@@ -8,8 +8,12 @@ Luego abrir:  http://localhost:5000
 """
 
 import re
+import subprocess
+import sys
 import threading
 from pathlib import Path
+
+import requests
 
 from flask import Flask, render_template, send_from_directory, jsonify, request, abort
 from flask_socketio import SocketIO, emit
@@ -30,6 +34,15 @@ from yt_mp3 import (
     _TITLE_NOISE,
 )
 import yt_dlp
+
+# Spotify resolver (sin credenciales — usa embed público)
+from spotify_resolver import (
+    is_spotify_url,
+    parse_spotify_url,
+    playlist_info_and_tracks,
+    track_from_id,
+    album_tracks_from_id,
+)
 
 try:
     import static_ffmpeg
@@ -120,6 +133,21 @@ def delete_file():
     return jsonify({"deleted": rel_path})
 
 
+@app.route("/files/open-folder", methods=["POST"])
+def open_folder():
+    """Abre la carpeta de descargas en el explorador de archivos del sistema."""
+    try:
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer", str(DOWNLOADS_DIR)])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(DOWNLOADS_DIR)])
+        else:
+            subprocess.Popen(["xdg-open", str(DOWNLOADS_DIR)])
+        return jsonify({"opened": True})
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
 @app.route("/download/stop", methods=["POST"])
 def stop_download_http():
     """Solicita detener la descarga activa."""
@@ -164,13 +192,10 @@ def handle_download(data: dict):
     stopped = False
     _stop_event.clear()
     try:
-        stopped = _run_download(
-            url,
-            quality,
-            limit,
-            playlist_folder,
-            full_playlist,
-        )
+        if is_spotify_url(url):
+            stopped = _run_spotify_download(url, quality, limit, playlist_folder)
+        else:
+            stopped = _run_download(url, quality, limit, playlist_folder, full_playlist)
     except Exception as exc:  # pragma: no cover - error inesperado en runtime
         emit("error", {"msg": f"Error inesperado: {exc}"})
     finally:
@@ -262,9 +287,13 @@ def _run_download(
             raise yt_dlp.utils.DownloadCancelled("Detenida por el usuario")
 
         if d["status"] == "downloading":
-            fname = d.get("filename")
-            if fname and fname != current["last_file"]:
-                current["last_file"] = fname
+            # Use video ID to detect a new track — yt-dlp downloads multiple
+            # fragments per video (audio + video streams), each with a different
+            # filename, so tracking by filename causes the counter to spike.
+            info_dict = d.get("info_dict") or {}
+            track_key = info_dict.get("id") or d.get("filename")
+            if track_key and track_key != current["last_file"]:
+                current["last_file"] = track_key
                 current["index"] += 1
                 _emit("track_start", {"index": current["index"], "total": to_download})
 
@@ -386,6 +415,256 @@ def _run_download(
     else:
         msg = f"🎧 Descarga completada: {ok} archivo(s)"
     _emit("log", {"msg": msg})
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Spotify — tags y descarga
+# ---------------------------------------------------------------------------
+
+def _write_spotify_tags(
+    path: Path,
+    track: dict,
+    track_number: int | None = None,
+) -> None:
+    """Escribe tags ID3 con metadatos de Spotify, incluyendo portada de álbum."""
+    try:
+        from mutagen.id3 import (
+            ID3, ID3NoHeaderError, TIT2, TPE1, TALB, TDRC, TRCK, APIC,
+        )
+        try:
+            tags = ID3(str(path))
+        except ID3NoHeaderError:
+            tags = ID3()
+        name = track.get('name', '')
+        artist = track.get('artist', '')
+        album = track.get('album_name', '')
+        year = track.get('year', '') or (
+            track.get('release_date', '')[:4]
+            if track.get('release_date') else ''
+        )
+        if name:
+            tags['TIT2'] = TIT2(encoding=3, text=name)
+        if artist:
+            tags['TPE1'] = TPE1(encoding=3, text=artist)
+        if album:
+            tags['TALB'] = TALB(encoding=3, text=album)
+        if year:
+            tags['TDRC'] = TDRC(encoding=3, text=year)
+        if track_number:
+            tags['TRCK'] = TRCK(encoding=3, text=str(track_number))
+
+        # Embed album cover art (APIC) from Spotify CDN
+        cover_url = track.get('cover_url')
+        if cover_url:
+            try:
+                resp = requests.get(cover_url, timeout=10)
+                if resp.ok:
+                    mime = resp.headers.get(
+                        'content-type', 'image/jpeg'
+                    ).split(';')[0].strip()
+                    tags['APIC:'] = APIC(
+                        encoding=3,
+                        mime=mime,
+                        type=3,    # Front cover
+                        desc='Cover',
+                        data=resp.content,
+                    )
+            except Exception:
+                pass  # cover art is nice-to-have
+
+        tags.save(str(path))
+    except Exception:
+        pass  # tags are nice-to-have, never block the download
+
+
+def _run_spotify_download(
+    url: str,
+    quality: str,
+    limit: int | None,
+    playlist_folder: bool,
+) -> bool:
+    """Resuelve una URL de Spotify, luego descarga cada pista desde YouTube."""
+
+    if _stop_event.is_set():
+        _emit("log", {"msg": "⏹ Descarga detenida por el usuario"})
+        return True
+
+    _emit("log", {"msg": "🟢 Resolviendo lista de Spotify…"})
+
+    parsed = parse_spotify_url(url)
+    if not parsed:
+        _emit("error", {"msg": "URL de Spotify inválida."})
+        return False
+
+    kind, sid = parsed
+    playlist_name: str | None = None
+
+    try:
+        if kind == 'playlist':
+            playlist_name, tracks = playlist_info_and_tracks(sid)
+            _emit("log", {"msg": f"🎵 Playlist: {playlist_name} — {len(tracks)} canciones"})
+        elif kind == 'track':
+            track = track_from_id(sid)
+            tracks = [track]
+            _emit("log", {"msg": f"🎵 Canción: {track.get('artist')} - {track.get('name')}"})
+        elif kind == 'album':
+            tracks = album_tracks_from_id(sid)
+            playlist_name = tracks[0].get('album_name') if tracks else None
+            _emit("log", {"msg": f"💿 Álbum: {playlist_name} — {len(tracks)} canciones"})
+        else:
+            _emit("error", {"msg": f"Tipo de Spotify no soportado: {kind}"})
+            return False
+    except Exception as exc:
+        _emit("error", {"msg": f"Error al resolver Spotify: {exc}"})
+        return False
+
+    if limit:
+        tracks = tracks[:limit]
+
+    total = len(tracks)
+    if not total:
+        _emit("log", {"msg": "⚠ No se encontraron canciones en esta lista."})
+        return False
+
+    is_playlist = total > 1
+    flat_info = {"title": playlist_name} if playlist_name else {}
+    dest_dir = _determine_dest_dir(
+        DOWNLOADS_DIR, is_playlist, playlist_folder, flat_info
+    )
+
+    _emit("progress_init", {"total": total})
+
+    ok = 0
+    for idx, track in enumerate(tracks, start=1):
+        if _stop_event.is_set():
+            _emit("log", {"msg": "⏹ Descarga detenida por el usuario"})
+            return True
+
+        artist = track.get('artist', '')
+        name = track.get('name', '')
+        query = f"ytsearch1:{artist} - {name}"
+
+        _emit("track_start", {"index": idx, "total": total})
+        _emit("log", {"msg": f"🔍 [{idx}/{total}] {artist} - {name}"})
+
+        current: dict = {"last_file": None}
+
+        def progress_hook(d: dict, _idx=idx, _total=total):
+            if _stop_event.is_set():
+                raise yt_dlp.utils.DownloadCancelled("Detenida por el usuario")
+            if d["status"] == "downloading":
+                info_dict = d.get("info_dict") or {}
+                track_key = info_dict.get("id") or d.get("filename")
+                if track_key and track_key != current["last_file"]:
+                    current["last_file"] = track_key
+                downloaded = d.get("downloaded_bytes", 0)
+                total_b = d.get("total_bytes") or d.get("total_bytes_estimate", 0)
+                speed = d.get("speed") or 0
+                if total_b:
+                    track_pct = downloaded / total_b * 100
+                    # overall progress: completed tracks + current track fraction
+                    overall = round((_idx - 1 + track_pct / 100) / _total * 100, 1)
+                    speed_kb = round(speed / 1024, 1)
+                    _emit("progress", {
+                        "pct": overall, "speed_kb": speed_kb,
+                        "index": _idx, "total": _total,
+                    })
+            elif d["status"] == "finished":
+                _emit("log", {"msg": "  ✅ Convirtiendo a MP3…"})
+
+        opts: dict = {
+            "format": "bestaudio/best",
+            "outtmpl": str(DOWNLOADS_DIR / "%(id)s.%(ext)s"),
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": quality,
+                },
+                {"key": "FFmpegMetadata", "add_metadata": True},
+            ],
+            "progress_hooks": [progress_hook],
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "ignoreerrors": True,
+        }
+
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(query, download=True) or {}
+        except yt_dlp.utils.DownloadCancelled:
+            _emit("log", {"msg": "⏹ Descarga detenida por el usuario"})
+            return True
+        except Exception as exc:
+            _emit("log", {"msg": f"  ⚠ Error descargando: {artist} - {name}: {exc}"})
+            continue
+
+        # ytsearch devuelve los resultados en info['entries']
+        entries = list(info.get("entries") or [])
+        entry = next((e for e in entries if e), None) or (
+            info if info.get("id") else None
+        )
+
+        # Fallback: búsqueda más amplia si el primer resultado no encontró nada
+        if not entry and not _stop_event.is_set():
+            _emit("log", {"msg": f"  🔄 Reintentando búsqueda ampliada…"})
+            fallback_query = f"ytsearch3:{artist} {name}"
+            try:
+                with yt_dlp.YoutubeDL({**opts, "ignoreerrors": True}) as ydl:
+                    fb_info = ydl.extract_info(fallback_query, download=False) or {}
+                fb_entries = list(fb_info.get("entries") or [])
+                entry = next((e for e in fb_entries if e), None)
+                if entry:
+                    # Descargar el resultado del fallback
+                    fallback_dl_query = f"https://www.youtube.com/watch?v={entry['id']}"
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        info = ydl.extract_info(fallback_dl_query, download=True) or {}
+                    entries = list(info.get("entries") or [])
+                    entry = next((e for e in entries if e), None) or (
+                        info if info.get("id") else None
+                    )
+            except yt_dlp.utils.DownloadCancelled:
+                _emit("log", {"msg": "⏹ Descarga detenida por el usuario"})
+                return True
+            except Exception:
+                entry = None
+
+        if not entry:
+            _emit("log", {"msg": f"  ⚠ No encontrado en YouTube: {artist} - {name}"})
+            continue
+
+        video_id = entry.get("id", "")
+        tmp_mp3 = DOWNLOADS_DIR / f"{video_id}.mp3"
+        if not tmp_mp3.exists():
+            _emit("log", {"msg": f"  ⚠ Archivo no generado: {artist} - {name}"})
+            continue
+
+        filename = _safe_filename(f"{artist} - {name}.mp3")
+        new_path = dest_dir / filename
+        counter = 1
+        while new_path.exists() and new_path != tmp_mp3:
+            new_path = dest_dir / _safe_filename(f"{artist} - {name} ({counter}).mp3")
+            counter += 1
+
+        tmp_mp3.rename(new_path)
+        _write_spotify_tags(new_path, track, idx if is_playlist else None)
+        _cleanup_temp_source_files(DOWNLOADS_DIR, video_id)
+
+        rel_path = str(new_path.relative_to(DOWNLOADS_DIR))
+        _emit("track_done", {
+            "index": idx,
+            "total": total,
+            "artist": artist,
+            "title": name,
+            "path": rel_path,
+            "size_mb": round(new_path.stat().st_size / 1_048_576, 1),
+        })
+        ok += 1
+
+    label = "Playlist" if kind == "playlist" else ("Álbum" if kind == "album" else "Canción")
+    _emit("log", {"msg": f"🎉 {label} de Spotify: {ok}/{total} descargadas"})
     return False
 
 

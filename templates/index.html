@@ -221,11 +221,33 @@
 
     .empty { text-align: center; color: var(--muted); padding: 32px 0; }
 
+    /* Source selector */
+    .source-selector {
+      display: flex; gap: 0; margin-bottom: 18px;
+      border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
+    }
+    .source-btn {
+      flex: 1; padding: 10px 8px; background: transparent;
+      border: none; color: var(--muted); font-size: .88rem; font-weight: 600;
+      cursor: pointer; transition: background .18s, color .18s;
+      display: flex; align-items: center; justify-content: center; gap: 6px;
+    }
+    .source-btn.active { background: var(--accent); color: #fff; }
+    .source-btn:not(.active):hover { background: var(--surface); color: var(--text); }
+
+    .spotify-badge {
+      display: inline-block; background: #1db954; color: #000;
+      font-size: .72rem; font-weight: 700; border-radius: 4px;
+      padding: 2px 6px; margin-left: 6px; vertical-align: middle;
+    }
+
     @media (max-width: 480px) {
       header h1 { font-size: 1.5rem; }
       .card { padding: 18px; }
       .row { flex-direction: column; gap: 10px; }
     }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
   </style>
 </head>
 <body>
@@ -237,7 +259,18 @@
 
 <!-- Download form -->
 <div class="card">
-  <label for="url">URL de YouTube (video o playlist)</label>
+
+  <!-- Source selector -->
+  <div class="source-selector" id="sourceSelector">
+    <button class="source-btn active" id="btnYouTube" onclick="setSource('youtube')">
+      ▶ YouTube
+    </button>
+    <button class="source-btn" id="btnSpotify" onclick="setSource('spotify')">
+      🟢 Spotify <span class="spotify-badge">NUEVO</span>
+    </button>
+  </div>
+
+  <label for="url" id="urlLabel">URL de YouTube (video o playlist)</label>
   <input id="url" type="text" placeholder="https://www.youtube.com/watch?v=..." autocomplete="off" />
 
   <div class="row">
@@ -262,7 +295,7 @@
     <span>Crear subcarpeta por playlist</span>
   </div>
 
-  <div class="toggle-row">
+  <div class="toggle-row" id="fullPlaylistRow">
     <div
       class="toggle on"
       id="fullPlaylistToggle"
@@ -290,6 +323,15 @@
     <span id="prog-pct">0%</span>
   </div>
   <div class="prog-bar-bg"><div class="prog-bar" id="prog-bar"></div></div>
+  <!-- Spotify resolving indicator -->
+  <div id="spotify-resolving" style="display:none;align-items:center;gap:8px;
+       margin-top:10px;padding:8px 12px;border-radius:8px;
+       background:rgba(29,185,84,.12);border:1px solid rgba(29,185,84,.3)">
+    <span style="animation:spin 1s linear infinite;display:inline-block">🔄</span>
+    <span style="color:#1db954;font-size:.85rem;font-weight:600">
+      Resolviendo lista de Spotify… espera un momento
+    </span>
+  </div>
 </div>
 
 <!-- Log / Historial -->
@@ -303,7 +345,10 @@
 
 <!-- Files -->
 <div class="card" id="files-section">
-  <h2>📁 Archivos descargados</h2>
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+    <h2 style="margin:0">📁 Archivos descargados</h2>
+    <button class="clear-btn" onclick="openDownloadsFolder()" title="Abrir carpeta de descargas">📂 Abrir carpeta</button>
+  </div>
   <div id="files-list"><div class="empty">Aún no hay archivos</div></div>
 </div>
 
@@ -311,6 +356,48 @@
   const socket = io();
   let folderEnabled = true;
   let fullPlaylistEnabled = true;
+  let currentSource = 'youtube';  // 'youtube' | 'spotify'
+
+  const SOURCE_CONFIG = {
+    youtube: {
+      label: 'URL de YouTube (video o playlist)',
+      placeholder: 'https://www.youtube.com/watch?v=...',
+      btnText: '⬇ Descargar MP3',
+    },
+    spotify: {
+      label: '🟢 URL de Spotify (canción, álbum o playlist)',
+      placeholder: 'https://open.spotify.com/playlist/...',
+      btnText: '🟢 Descargar desde Spotify',
+    },
+  };
+
+  function setSource(src, { clearUrl = true } = {}) {
+    currentSource = src;
+    const cfg = SOURCE_CONFIG[src];
+
+    document.getElementById('urlLabel').textContent = cfg.label;
+    document.getElementById('url').placeholder = cfg.placeholder;
+    if (clearUrl) document.getElementById('url').value = '';
+    document.getElementById('dlBtn').textContent = cfg.btnText;
+
+    document.getElementById('btnYouTube').classList.toggle('active', src === 'youtube');
+    document.getElementById('btnSpotify').classList.toggle('active', src === 'spotify');
+
+    // "Descargar playlist completa" no aplica a Spotify (se detecta automáticamente)
+    document.getElementById('fullPlaylistRow').style.display =
+      src === 'spotify' ? 'none' : 'flex';
+  }
+
+  // Auto-detect source when user types or pastes a URL
+  document.getElementById('url').addEventListener('input', function () {
+    const val = this.value.trim();
+    if (!val) return;
+    if (val.includes('spotify.com') || val.startsWith('spotify:')) {
+      setSource('spotify', { clearUrl: false });
+    } else if (val.includes('youtube.com') || val.includes('youtu.be')) {
+      setSource('youtube', { clearUrl: false });
+    }
+  });
 
   function toggleFolder() {
     folderEnabled = !folderEnabled;
@@ -325,7 +412,12 @@
 
   function startDownload() {
     const url = document.getElementById('url').value.trim();
-    if (!url) { alert('Ingresa una URL de YouTube'); return; }
+    if (!url) {
+      alert(currentSource === 'spotify'
+        ? 'Ingresa una URL de Spotify'
+        : 'Ingresa una URL de YouTube');
+      return;
+    }
 
     const quality = document.getElementById('quality').value;
     const limit = parseInt(document.getElementById('limit').value) || 0;
@@ -336,23 +428,35 @@
     document.getElementById('progress-section').style.display = 'block';
     setProgress(0, 'Iniciando…');
 
+    // Show Spotify resolving indicator while metadata is being fetched
+    if (currentSource === 'spotify') {
+      document.getElementById('spotify-resolving').style.display = 'flex';
+    }
+
     socket.emit('start_download', {
       url, quality, limit,
       playlist_folder: folderEnabled,
-      full_playlist: fullPlaylistEnabled
+      full_playlist: fullPlaylistEnabled,
     });
   }
 
+  function _hideResolvingBadge() {
+    document.getElementById('spotify-resolving').style.display = 'none';
+  }
+
   socket.on('log', d => addLog(d.msg));
-  socket.on('error', d => { addLog('❌ ' + d.msg, 'err'); setDownloading(false); });
+  socket.on('error', d => { addLog('❌ ' + d.msg, 'err'); _hideResolvingBadge(); setDownloading(false); });
 
   socket.on('progress_init', d => {
+    _hideResolvingBadge();
     setProgress(0, `Preparando ${d.total} canción(es)…`);
   });
 
   socket.on('track_start', d => {
+    _hideResolvingBadge();
     addLog(`⬇ [${d.index}/${d.total}] descargando…`);
-    setProgress(0, `Canción ${d.index} de ${d.total}`);
+    const overallStart = Math.round((d.index - 1) / d.total * 100);
+    setProgress(overallStart, `Canción ${d.index} de ${d.total}`);
   });
 
   socket.on('progress', d => {
@@ -361,10 +465,13 @@
 
   socket.on('track_done', d => {
     addLog(`✅ ${d.artist} - ${d.title} (${d.size_mb} MB)`, 'ok');
+    const overallDone = Math.round(d.index / d.total * 100);
+    setProgress(overallDone, `${d.index}/${d.total} completadas`);
     loadFiles();
   });
 
   socket.on('done', d => {
+    _hideResolvingBadge();
     if (d && d.stopped) {
       setProgress(0, 'Descarga detenida');
       setDownloading(false);
@@ -382,7 +489,7 @@
     const stopBtn = document.getElementById('stopBtn');
     const stopFab = document.getElementById('stopFab');
     btn.disabled = active;
-    btn.textContent = active ? '⏳ Descargando…' : '⬇ Descargar MP3';
+    btn.textContent = active ? '⏳ Descargando…' : SOURCE_CONFIG[currentSource].btnText;
     btn.classList.toggle('downloading', active);
     stopBtn.disabled = !active;
     stopFab.disabled = !active;
@@ -526,6 +633,15 @@
 
   function escHtml(s) {
     return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  }
+
+  async function openDownloadsFolder() {
+    try {
+      const res = await fetch('/files/open-folder', { method: 'POST' });
+      if (!res.ok) throw new Error();
+    } catch (_) {
+      addLog('❌ No se pudo abrir la carpeta de descargas', 'err');
+    }
   }
 
   // Load files on start

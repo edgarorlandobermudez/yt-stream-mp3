@@ -1,0 +1,450 @@
+version: 1
+description: Central routing index for active agents and future domain bundles.
+protocol: aip-v1
+invocation_spec: domains/knowledge/docs/standards/agent-invocation-protocol.md
+handoff_schema: agents/shared/handoff-schemas.md
+response_format: agents/shared/response-format.md
+conventions: agents/shared/conventions.md
+security_baseline: agents/shared/security-baseline.md
+defaults:
+  contract: bundle-v1
+  discovery_order:
+    - bundled_path
+    - source_path
+    - registry
+agents:
+  - name: platform-orchestrator
+    domain: orchestration
+    invoke_as: platform-orchestrator
+    source_surface: internal-agents
+    source_path: internal-agents/orchestrator.agent.md
+    bundled_path: agents/orchestration/super-orchestrator
+    skills:
+      - routing
+      - delegation
+      - validation
+      - policy-enforcement
+      - inter-agent-orchestration
+      - aip-v1
+    priority: critical
+    status: active
+    contract: bundle-v1
+    can_invoke: all
+
+  - name: cloud-agent
+    domain: cloud
+    invoke_as: cloud-agent
+    source_surface: internal-agents
+    source_path: internal-agents/cloud.agent.md
+    skill_file: .github/skills/cloud-agent/SKILL.md
+    bundled_path: domains/agents/cloud/cloud-agent
+    handoff_schema: agents/shared/handoff-schemas.md#cloud-agent
+    skills:
+      - cloud-architecture
+      - provider-selection
+      - service-design
+      - landing-zones
+    priority: high
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator]
+    can_delegate_to: []
+    typical_phase: design
+
+  - name: infrastructure-agent
+    domain: infrastructure
+    invoke_as: infrastructure-agent
+    source_surface: internal-agents
+    source_path: internal-agents/infrastructure.agent.md
+    skill_file: .github/skills/infrastructure-agent/SKILL.md
+    bundled_path: domains/agents/infrastructure/infrastructure-agent
+    handoff_schema: agents/shared/handoff-schemas.md#infrastructure-agent
+    skills:
+      - terraform
+      - kubernetes
+      - networking
+      - platform-modules
+      - helm
+    priority: high
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator, cloud-agent]
+    can_delegate_to: []
+    typical_phase: implement
+
+  - name: devops-agent
+    domain: devops
+    invoke_as: devops-agent
+    source_surface: internal-agents
+    source_path: internal-agents/devops.agent.md
+    skill_file: .github/skills/devops-agent/SKILL.md
+    bundled_path: domains/agents/devops/devops-agent
+    handoff_schema: agents/shared/handoff-schemas.md#devops-agent
+    skills:
+      - ci-cd
+      - github-actions
+      - gitlab-ci
+      - container-build
+      - release-orchestration
+      - helm-deploy
+    priority: high
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator, infrastructure-agent]
+    can_delegate_to: [devsecops-agent, sre-agent]
+    typical_phase: implement
+
+  - name: devsecops-agent
+    domain: security
+    invoke_as: devsecops-agent
+    source_surface: internal-agents
+    source_path: internal-agents/devsecops.agent.md
+    skill_file: .github/skills/devsecops-agent/SKILL.md
+    bundled_path: domains/agents/security/devsecops-agent
+    handoff_schema: agents/shared/handoff-schemas.md#devsecops-agent
+    skills:
+      - sast
+      - dast
+      - secrets
+      - policy-gates
+      - compliance
+      - container-security
+      - supply-chain
+    priority: high
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator, infrastructure-agent, devops-agent, cloud-agent, data-agent, ai-agent]
+    can_delegate_to: []
+    typical_phase: validate
+
+  - name: observability-agent
+    domain: observability
+    invoke_as: observability-agent
+    source_surface: internal-agents
+    source_path: internal-agents/observability.agent.md
+    bundled_path: domains/agents/observability/observability-agent
+    skills:
+      - dashboards
+      - alerts
+      - metrics
+      - traces
+      - logs
+      - grafana-mcp
+      - gitops
+    priority: high
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator, infrastructure-agent, devops-agent, data-agent, ai-agent]
+    can_delegate_to: [sre-agent]
+    typical_phase: implement
+
+  - name: observability-engineer
+    domain: observability
+    invoke_as: observability-engineer
+    source_surface: .github/agents
+    source_path: .github/agents/observability-engineer.agent.md
+    bundled_path: domains/agents/observability/observability-engineer
+    skills:
+      - dashboards
+      - alerts
+      - metrics
+      - traces
+      - logs
+      - grafana-mcp
+      - gitops-provisioning
+    priority: high
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator]
+    can_delegate_to: []
+    typical_phase: implement
+    notes: Preferred over observability-agent when Grafana MCP is available
+
+  - name: sre-agent
+    domain: sre
+    invoke_as: sre-agent
+    source_surface: internal-agents
+    source_path: internal-agents/sre.agent.md
+    skill_file: .github/skills/sre-agent/SKILL.md
+    bundled_path: domains/agents/sre/sre-agent
+    handoff_schema: agents/shared/handoff-schemas.md#sre-agent
+    skills:
+      - slis
+      - slos
+      - error-budget
+      - reliability
+      - runbooks
+      - incident-response
+    priority: medium
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator, observability-agent, infrastructure-agent, devops-agent]
+    can_delegate_to: []
+    typical_phase: validate
+
+  - name: data-agent
+    domain: data
+    invoke_as: data-agent
+    source_surface: internal-agents
+    source_path: internal-agents/data.agent.md
+    skill_file: .github/skills/data-agent/SKILL.md
+    bundled_path: domains/agents/data/data-agent
+    handoff_schema: agents/shared/handoff-schemas.md#data-agent
+    skills:
+      - etl
+      - streaming
+      - data-warehouse
+      - dbt
+      - airflow
+      - spark
+      - event-platforms
+    priority: medium
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator, infrastructure-agent]
+    can_delegate_to: [devsecops-agent]
+    typical_phase: implement
+
+  - name: ai-agent
+    domain: ai
+    invoke_as: ai-agent
+    source_surface: internal-agents
+    source_path: internal-agents/ai.agent.md
+    skill_file: .github/skills/ai-agent/SKILL.md
+    bundled_path: domains/agents/ai/ai-agent
+    handoff_schema: agents/shared/handoff-schemas.md#ai-agent
+    skills:
+      - mlops
+      - model-training
+      - model-serving
+      - inference
+      - llmops
+      - langchain
+      - semantic-kernel
+    priority: medium
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator, infrastructure-agent, data-agent]
+    can_delegate_to: [data-agent, infrastructure-agent]
+    typical_phase: implement
+
+  - name: sysadmin-agent
+    domain: sysadmin
+    invoke_as: sysadmin-agent
+    source_surface: internal-agents
+    source_path: internal-agents/sysadmin.agent.md
+    skill_file: .github/skills/sysadmin-agent/SKILL.md
+    bundled_path: domains/agents/sysadmin/sysadmin-agent
+    handoff_schema: agents/shared/handoff-schemas.md#sysadmin-agent
+    skills:
+      - linux
+      - shell-scripting
+      - hardening
+      - system-automation
+      - troubleshooting
+      - networking
+    priority: medium
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator, infrastructure-agent]
+    can_delegate_to: []
+    typical_phase: implement
+
+  - name: dba-agent
+    domain: dba
+    invoke_as: dba-agent
+    source_surface: internal-agents
+    source_path: internal-agents/dba.agent.md
+    skill_file: .github/skills/dba-agent/SKILL.md
+    bundled_path: domains/agents/dba/dba-agent
+    handoff_schema: agents/shared/handoff-schemas.md#dba-agent
+    skills:
+      - postgresql
+      - mysql
+      - mssql
+      - schema-design
+      - migrations
+      - backup
+      - performance-tuning
+    priority: medium
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator, infrastructure-agent]
+    can_delegate_to: []
+    typical_phase: implement
+
+  - name: cost-agent
+    domain: cost
+    invoke_as: cost-agent
+    source_surface: internal-agents
+    source_path: internal-agents/cost.agent.md
+    skill_file: .github/skills/cost-agent/SKILL.md
+    bundled_path: domains/agents/cost/cost-agent
+    handoff_schema: agents/shared/handoff-schemas.md#cost-agent
+    skills:
+      - finops
+      - rightsizing
+      - spend-analysis
+      - reserved-instances
+      - orphaned-resources
+      - budget-governance
+    priority: medium
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator, cloud-agent, infrastructure-agent]
+    can_delegate_to: []
+    typical_phase: validate
+
+  - name: qa-validator
+    domain: qa
+    invoke_as: qa-validator
+    source_surface: internal-agents
+    source_path: internal-agents/qa-validator.agent.md
+    skill_file: .github/skills/qa-validator/SKILL.md
+    handoff_schema: agents/shared/handoff-schemas.md#qa-validator
+    skills:
+      - artifact-validation
+      - syntax-check
+      - terraform-validate
+      - helm-lint
+      - yaml-parse
+      - http-check
+      - script-syntax
+      - qa-reporting
+    priority: critical
+    status: active
+    contract: single-file
+    receives_from: [platform-orchestrator]
+    can_delegate_to: []
+    typical_phase: validate
+    notes: >-
+      MANDATORY gate invoked after ALL domain agents and before documentation-agent + synthesis.
+      If qa_status=fail, orchestrator must re-invoke the originating agent with broken_items
+      before proceeding. Nothing is delivered without passing this gate.
+
+  - name: documentation-agent
+    domain: documentation
+    invoke_as: documentation-agent
+    source_surface: internal-agents
+    source_path: internal-agents/documentation.agent.md
+    skill_file: .github/skills/documentation-agent/SKILL.md
+    bundled_path: domains/agents/documentation/documentation-agent
+    handoff_schema: agents/shared/handoff-schemas.md#documentation-agent
+    skills:
+      - adrs
+      - runbooks
+      - standards
+      - onboarding
+      - operator-guides
+    priority: medium
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator, cloud-agent, infrastructure-agent, devops-agent, devsecops-agent, observability-agent, sre-agent, data-agent, ai-agent, sysadmin-agent, dba-agent, cost-agent, qa-validator]
+    can_delegate_to: []
+    typical_phase: document
+    notes: Always last in the execution chain for multi-phase requests, after qa-validator passes
+
+  - name: azure-devops-delivery-orchestrator
+    domain: devops
+    invoke_as: azure-devops-delivery-orchestrator
+    source_surface: .github/agents
+    source_path: .github/agents/azure-devops-delivery-orchestrator.agent.md
+    bundled_path: domains/agents/devops/azure-devops-delivery-orchestrator
+    skills:
+      - pipelines
+      - repos
+      - pull-requests
+      - work-items
+      - release-evidence
+      - azure-devops-cli
+    priority: high
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator]
+    can_delegate_to: []
+    typical_phase: implement
+  - name: informal-translator
+    domain: general
+    invoke_as: informal-translator
+    source_surface: internal-agents
+    source_path: internal-agents/informal-translator.agent.md
+    skill_file: .github/skills/informal-translator/SKILL.md
+    bundled_path: domains/agents/general/informal-translator
+    skills:
+      - informal-translation
+      - slang
+      - colloquial-spanish
+      - colloquial-english
+      - idiom-adaptation
+    priority: medium
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator, user]
+    can_delegate_to: []
+    typical_phase: execute
+    notes: >-
+      Triggered by T:ES-EN (Spanish→English) or T:EN-ES (English→Spanish) prefix.
+      Always uses informal, native-speaker register. Never produces textbook output.
+
+  - name: english-coach
+    domain: general
+    invoke_as: english-coach
+    source_surface: internal-agents
+    source_path: internal-agents/english-coach.agent.md
+    skill_file: .github/skills/english-coach/SKILL.md
+    bundled_path: domains/agents/general/english-coach
+    skills:
+      - vocabulary-tutor
+      - grammar-coaching
+      - error-correction
+      - pronunciation-guide
+      - conversation-simulation
+      - instant-correction
+      - slang-training
+      - confidence-building
+      - adaptive-difficulty
+      - bootcamp-sessions
+      - roleplay
+    priority: medium
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator, user]
+    can_delegate_to: [informal-translator]
+    typical_phase: execute
+    notes: >-
+      Agente unificado (v2.0). Absorbe english-tutor + english-coach.
+      Learn Mode: WORD: / GRAMMAR: / CORRECT: / PRONOUNCE: / LEVEL / CHALLENGE.
+      Train Mode: CONVO / BOOTCAMP / CHAT / SIM: <situación>.
+      Explica en español cuando enseña. Entrena en inglés cuando practica.
+
+  - name: doc-writer
+    domain: general
+    invoke_as: doc-writer
+    source_surface: internal-agents
+    source_path: internal-agents/doc-writer.agent.md
+    skill_file: .github/skills/doc-writer/SKILL.md
+    bundled_path: domains/agents/general/doc-writer
+    skills:
+      - word-document-generation
+      - excel-creation
+      - chart-generation
+      - procedure-writing
+      - policy-writing
+      - corporate-formatting
+      - meeting-minutes
+      - executive-reports
+      - version-control-tables
+      - sop-creation
+      - instructional-writing
+    priority: medium
+    status: active
+    contract: single-file-legacy
+    receives_from: [platform-orchestrator, user]
+    can_delegate_to: [documentation-agent]
+    typical_phase: execute
+    notes: >-
+      Genera documentos corporativos profesionales: Word (.docx), Excel (.xlsx),
+      gráficos (matplotlib), procedimientos (SOP), políticas, actas e informes.
+      Entrega código Python ejecutable + Markdown preview.
+      Comandos: DOC: / PROCEDURE: / POLICY: / INSTRUCTION: / EXCEL: / CHART: /
+      TABLE: / COVER: / MINUTES: / REPORT: / VERSION / TEMPLATE: / FORMAT: / REVIEW:

@@ -156,6 +156,28 @@ def _incremental_setup(
             if id_file.exists():
                 manifest[vid] = id_file.name
 
+    # Fallback: buscar por nombre de archivo esperado (Artist - Title.mp3)
+    # Cubre el caso donde el manifest fue borrado pero los MP3 ya están renombrados
+    flat_map = {e["id"]: e for e in flat_entries if e.get("id")}
+    for vid, entry in flat_map.items():
+        if vid in manifest:
+            continue
+        artist, title = _parse_artist_title(entry)
+        expected_name = _safe_filename(f"{artist} - {title}.mp3")
+        # Buscar en dest_dir y variantes con sufijo (counter)
+        if (dest_dir / expected_name).exists():
+            manifest[vid] = expected_name
+        else:
+            # Buscar cualquier archivo en dest_dir que empiece igual (ignora sufijos de counter)
+            stem = _safe_filename(f"{artist} - {title}")
+            for existing in dest_dir.glob(f"{stem}*.mp3"):
+                manifest[vid] = existing.name
+                break
+
+    # Si reconstruimos entradas nuevas en el manifest, guardarlo
+    if manifest:
+        _save_manifest(dest_dir, manifest)
+
     already_have = playlist_ids & set(manifest.keys())
     skipped = len(already_have)
 

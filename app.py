@@ -65,6 +65,13 @@ socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
 _download_lock = threading.Lock()
 _stop_event = threading.Event()
 
+# Estado observable para sincronizar reconexiones
+_download_state: dict = {"active": False, "index": 0, "total": 0, "artist": "", "title": ""}
+
+
+def _update_state(**kwargs):
+    _download_state.update(kwargs)
+
 
 # ---------------------------------------------------------------------------
 # Rutas Flask
@@ -155,6 +162,12 @@ def stop_download_http():
     return jsonify({"stopping": True})
 
 
+@app.route("/status")
+def download_status():
+    """Estado actual de la descarga para sync tras reconexión."""
+    return jsonify(_download_state)
+
+
 @app.route("/download/<path:filepath>")
 def download_file(filepath):
     """Sirve el MP3 para descarga."""
@@ -191,6 +204,7 @@ def handle_download(data: dict):
 
     stopped = False
     _stop_event.clear()
+    _update_state(active=True, index=0, total=0, artist="", title="")
     try:
         if is_spotify_url(url):
             stopped = _run_spotify_download(url, quality, limit, playlist_folder)
@@ -199,6 +213,7 @@ def handle_download(data: dict):
     except Exception as exc:  # pragma: no cover - error inesperado en runtime
         emit("error", {"msg": f"Error inesperado: {exc}"})
     finally:
+        _update_state(active=False)
         _download_lock.release()
         emit("done", {"stopped": bool(stopped)})
 
@@ -207,6 +222,13 @@ def handle_download(data: dict):
 def handle_stop_download():
     """Marca la descarga actual para detenerse."""
     _stop_event.set()
+
+
+@socketio.on("connect")
+def handle_connect():
+    """Al reconectar, envía el estado actual al cliente."""
+    if _download_state.get("active"):
+        emit("resuming", _download_state)
 
 
 def _emit(event: str, data: dict):
@@ -547,6 +569,7 @@ def _run_spotify_download(
 
         _emit("track_start", {"index": idx, "total": total})
         _emit("log", {"msg": f"🔍 [{idx}/{total}] {artist} - {name}"})
+        _update_state(active=True, index=idx, total=total, artist=artist, title=name)
 
         current: dict = {"last_file": None}
 
@@ -573,6 +596,19 @@ def _run_spotify_download(
             elif d["status"] == "finished":
                 _emit("log", {"msg": "  ✅ Convirtiendo a MP3…"})
 
+        # Saltar si el archivo ya existe (resume tras interrupción)
+        expected_path = dest_dir / _safe_filename(f"{artist} - {name}.mp3")
+        if expected_path.exists():
+            _emit("log", {"msg": f"  ⏭ Ya existe: {artist} - {name}"})
+            _emit("track_done", {
+                "index": idx, "total": total,
+                "artist": artist, "title": name,
+                "path": str(expected_path.relative_to(DOWNLOADS_DIR)),
+                "size_mb": round(expected_path.stat().st_size / 1_048_576, 1),
+            })
+            ok += 1
+            continue
+
         opts: dict = {
             "format": "bestaudio/best",
             "outtmpl": str(DOWNLOADS_DIR / "%(id)s.%(ext)s"),
@@ -589,6 +625,11 @@ def _run_spotify_download(
             "no_warnings": True,
             "noplaylist": True,
             "ignoreerrors": True,
+            "socket_timeout": 30,
+            "retries": 3,
+            "fragment_retries": 3,
+            # Preferir cliente iOS para evitar resultados DRM de YouTube Music
+            "extractor_args": {"youtube": {"player_client": ["ios", "android"]}},
         }
 
         try:
@@ -637,8 +678,38 @@ def _run_spotify_download(
 
         video_id = entry.get("id", "")
         tmp_mp3 = DOWNLOADS_DIR / f"{video_id}.mp3"
+
+        # Reintento anti-DRM: si el archivo no se creó (video protegido DRM),
+        # buscar con queries alternativas que eviten YouTube Music.
+        if not tmp_mp3.exists() and not _stop_event.is_set():
+            drm_retries = [
+                f"ytsearch1:{artist} - {name} audio",
+                f"ytsearch1:{artist} {name} lyrics",
+                f"ytsearch1:{artist} {name} oficial",
+            ]
+            for retry_q in drm_retries:
+                _emit("log", {"msg": f"  🔄 DRM detectado, reintentando: {retry_q}"})
+                try:
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        r_info = ydl.extract_info(retry_q, download=True) or {}
+                except yt_dlp.utils.DownloadCancelled:
+                    _emit("log", {"msg": "⏹ Descarga detenida por el usuario"})
+                    return True
+                except Exception:
+                    continue
+                r_entries = list(r_info.get("entries") or [])
+                r_entry = next((e for e in r_entries if e), None) or (
+                    r_info if r_info.get("id") else None
+                )
+                if r_entry:
+                    video_id = r_entry.get("id", "")
+                    tmp_mp3 = DOWNLOADS_DIR / f"{video_id}.mp3"
+                    if tmp_mp3.exists():
+                        entry = r_entry
+                        break
+
         if not tmp_mp3.exists():
-            _emit("log", {"msg": f"  ⚠ Archivo no generado: {artist} - {name}"})
+            _emit("log", {"msg": f"  ⚠ Archivo no generado (DRM o sin resultado): {artist} - {name}"})
             continue
 
         filename = _safe_filename(f"{artist} - {name}.mp3")

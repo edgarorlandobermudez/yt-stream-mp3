@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 SPOTIFY_URL_RE = re.compile(
     r'(?:https?://)?(?:open\.)?spotify\.com/'
+    r'(?:embed/)?'                          # soporta URLs de embed
     r'(?:intl-[a-z]{2}/)?'
     r'(?P<type>track|album|playlist|artist|episode|show)/'
     r'(?P<id>[A-Za-z0-9]+)'

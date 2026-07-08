@@ -15,6 +15,8 @@ from yt_mp3 import (
     _incremental_setup,
     _determine_dest_dir,
     _safe_filename,
+    _safe_track_path,
+    set_max_safe_path_length,
 )
 
 
@@ -152,6 +154,49 @@ def test_determine_dest_dir_no_folder(dest):
     info = {"title": "My Playlist"}
     result = _determine_dest_dir(dest, is_playlist=True, playlist_folder=False, flat_info=info)
     assert result == dest
+
+
+def test_determine_dest_dir_truncates_long_playlist_folder(dest):
+    info = {"title": "M" * 300}
+    result = _determine_dest_dir(dest, is_playlist=True, playlist_folder=True, flat_info=info)
+
+    assert result.parent == dest
+    assert len(result.name) <= 120
+    assert result.exists()
+
+
+def test_safe_filename_truncates_long_names():
+    long_name = "Artist - " + ("Cancion muy larga " * 30) + ".mp3"
+    safe = _safe_filename(long_name)
+
+    assert safe.endswith(".mp3")
+    assert len(safe) <= 180
+    assert "~" in safe
+
+
+def test_safe_track_path_preserves_artist_and_title(dest):
+    artist = "Yeison Jimenez, Jhon Alex Castaño, Pipe Bueno, Jessi Uribe, Ciro Quiñonez, Luis Alfonso"
+    title = "El Aventurero En El Cielo feat Jhon Alex Castaño Pipe Bueno Jessi Uribe Ciro Quiñonez Luis Alfonso Francy Jhonny Rivera Alzate Paola Jara Arelys Henao El Charrito Negro Alexis Escobar Alan Ramirez"
+
+    path = _safe_track_path(dest, artist, title)
+
+    assert path.parent == dest
+    assert path.suffix == ".mp3"
+    assert len(str(path)) <= 240
+    left, right = path.stem.split(" - ", 1)
+    assert left.startswith("Yeison Jimenez")
+    assert right.startswith("El Aventurero En El Cielo")
+
+
+def test_set_max_safe_path_length_updates_budget(dest):
+    original = _safe_track_path(dest, "Artist Largo", "Cancion larga").name
+    set_max_safe_path_length(90)
+    try:
+        short = _safe_track_path(dest, "Artist Largo", "Cancion larga").name
+        assert len(short) <= len(original)
+        assert short == original or len(short) < len(original)
+    finally:
+        set_max_safe_path_length(240)
 
 
 # ── _rename_id_files ────────────────────────────────────────────────

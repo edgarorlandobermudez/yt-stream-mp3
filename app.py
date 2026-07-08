@@ -18,8 +18,28 @@ import requests
 from flask import Flask, render_template, send_from_directory, jsonify, request, abort
 from flask_socketio import SocketIO, emit
 
+# Shared settings store
+from settings_store import (
+    get_max_path_length,
+    get_last_limit,
+    get_last_playlist_folder,
+    load_recent_limits,
+    load_recent_output_dirs,
+    get_last_source,
+    get_last_quality,
+    load_output_dir,
+    load_settings,
+    save_max_path_length,
+    save_last_limit,
+    save_last_playlist_folder,
+    save_last_source,
+    save_last_quality,
+    save_output_dir,
+)
+
 # Importar helpers de yt_mp3
 from yt_mp3 import (
+    MAX_SAFE_PATH_LENGTH,
     _cleanup_temp_source_files,
     _determine_dest_dir,
     _extract_flat,
@@ -28,8 +48,9 @@ from yt_mp3 import (
     _parse_artist_title,
     _prune_manifest,
     _rename_id_files,
-    _safe_filename,
+    _safe_track_path,
     _save_manifest,
+    set_max_safe_path_length,
     _write_id3_tags,
     _TITLE_NOISE,
 )
@@ -54,7 +75,7 @@ except ImportError:
 # Configuración
 # ---------------------------------------------------------------------------
 
-DOWNLOADS_DIR = Path(__file__).parent / "descargas"
+DOWNLOADS_DIR = load_output_dir(Path(__file__).parent / "descargas")
 DOWNLOADS_DIR.mkdir(exist_ok=True)
 
 app = Flask(__name__)
@@ -80,6 +101,68 @@ def _update_state(**kwargs):
 @app.route("/")
 def index():
     return render_template("index.html")
+
+
+@app.route("/settings", methods=["GET", "POST"])
+def settings():
+    """Lee o actualiza ajustes compartidos entre web y GUI."""
+    global DOWNLOADS_DIR
+    if request.method == "GET":
+        settings = load_settings()
+        current_output_dir = str(load_output_dir(DOWNLOADS_DIR))
+        recent_output_dirs = [current_output_dir]
+        for item in load_recent_output_dirs():
+            if item not in recent_output_dirs:
+                recent_output_dirs.append(item)
+        return jsonify({
+            "max_path_length": get_max_path_length(settings),
+            "output_dir": current_output_dir,
+            "recent_output_dirs": recent_output_dirs,
+            "last_source": get_last_source(settings),
+            "last_quality": get_last_quality(settings),
+            "last_limit": get_last_limit(settings),
+            "last_playlist_folder": get_last_playlist_folder(settings),
+            "recent_limits": load_recent_limits(),
+        })
+
+    data = request.get_json(silent=True) or {}
+    response: dict = {}
+
+    if "max_path_length" in data:
+        try:
+            response["max_path_length"] = save_max_path_length(int(data["max_path_length"]))
+        except (TypeError, ValueError):
+            return jsonify({"error": "max_path_length inválido"}), 400
+
+    if "output_dir" in data:
+        raw_output = (data.get("output_dir") or "").strip()
+        if not raw_output:
+            return jsonify({"error": "output_dir inválido"}), 400
+        normalized = save_output_dir(raw_output)
+        DOWNLOADS_DIR = normalized
+        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        response["output_dir"] = str(DOWNLOADS_DIR)
+        response["recent_output_dirs"] = [str(DOWNLOADS_DIR)] + [
+            item for item in load_recent_output_dirs()
+            if item != str(DOWNLOADS_DIR)
+        ]
+
+    if "last_source" in data:
+        response["last_source"] = save_last_source(data.get("last_source"))
+
+    if "last_quality" in data:
+        response["last_quality"] = save_last_quality(data.get("last_quality"))
+
+    if "last_limit" in data:
+        response["last_limit"] = save_last_limit(data.get("last_limit"))
+
+    if "last_playlist_folder" in data:
+        response["last_playlist_folder"] = save_last_playlist_folder(data.get("last_playlist_folder"))
+
+    if not response:
+        return jsonify({"error": "sin cambios"}), 400
+
+    return jsonify(response)
 
 
 @app.route("/files")
@@ -190,9 +273,16 @@ def download_file(filepath):
 def handle_download(data: dict):
     url = (data.get("url") or "").strip()
     quality = data.get("quality", "192")
+    save_last_quality(quality)
     limit = int(data.get("limit") or 0) or None
+    save_last_limit(limit)
     playlist_folder = bool(data.get("playlist_folder", True))
+    save_last_playlist_folder(playlist_folder)
     full_playlist = bool(data.get("full_playlist", True))
+    max_path_length = int(data.get("max_path_length") or 0) or get_max_path_length(load_settings())
+    last_source = str(data.get("last_source") or "").strip().lower()
+    if last_source in {"youtube", "spotify"}:
+        save_last_source(last_source)
 
     if not url:
         emit("error", {"msg": "URL vacía."})
@@ -207,9 +297,9 @@ def handle_download(data: dict):
     _update_state(active=True, index=0, total=0, artist="", title="")
     try:
         if is_spotify_url(url):
-            stopped = _run_spotify_download(url, quality, limit, playlist_folder)
+            stopped = _run_spotify_download(url, quality, limit, playlist_folder, max_path_length)
         else:
-            stopped = _run_download(url, quality, limit, playlist_folder, full_playlist)
+            stopped = _run_download(url, quality, limit, playlist_folder, full_playlist, max_path_length)
     except Exception as exc:  # pragma: no cover - error inesperado en runtime
         emit("error", {"msg": f"Error inesperado: {exc}"})
     finally:
@@ -241,11 +331,13 @@ def _run_download(
     limit: int | None,
     playlist_folder: bool,
     full_playlist: bool,
+    max_path_length: int = MAX_SAFE_PATH_LENGTH,
 ):
     if _stop_event.is_set():
         _emit("log", {"msg": "⏹ Descarga detenida por el usuario"})
         return True
 
+    set_max_safe_path_length(max_path_length)
     _emit("log", {"msg": f"🔍 Analizando URL…"})
 
     if full_playlist:
@@ -391,32 +483,39 @@ def _run_download(
             continue
 
         artist, title = _parse_artist_title(entry)
-        filename = _safe_filename(f"{artist} - {title}.mp3")
-        new_path = dest_dir / filename
+        try:
+            new_path = _safe_track_path(dest_dir, artist, title)
+        except ValueError as exc:
+            _emit("error", {"msg": str(exc)})
+            continue
 
         counter = 1
         while new_path.exists() and new_path != tmp_mp3:
-            new_path = dest_dir / _safe_filename(f"{artist} - {title} ({counter}).mp3")
+            try:
+                new_path = _safe_track_path(dest_dir, artist, title, counter=counter)
+            except ValueError as exc:
+                _emit("error", {"msg": str(exc)})
+                break
             counter += 1
+        else:
+            tmp_mp3.rename(new_path)
+            _write_id3_tags(new_path, entry, idx if is_playlist else None)
+            _cleanup_temp_source_files(DOWNLOADS_DIR, video_id)
 
-        tmp_mp3.rename(new_path)
-        _write_id3_tags(new_path, entry, idx if is_playlist else None)
-        _cleanup_temp_source_files(DOWNLOADS_DIR, video_id)
+            # Registrar en manifiesto
+            manifest[video_id] = str(new_path.relative_to(dest_dir))
+            _save_manifest(dest_dir, manifest)
 
-        # Registrar en manifiesto
-        manifest[video_id] = str(new_path.relative_to(dest_dir))
-        _save_manifest(dest_dir, manifest)
-
-        rel_path = str(new_path.relative_to(DOWNLOADS_DIR))
-        _emit("track_done", {
-            "index": idx,
-            "total": to_download,
-            "artist": artist,
-            "title": title,
-            "path": rel_path,
-            "size_mb": round(new_path.stat().st_size / 1_048_576, 1),
-        })
-        ok += 1
+            rel_path = str(new_path.relative_to(DOWNLOADS_DIR))
+            _emit("track_done", {
+                "index": idx,
+                "total": to_download,
+                "artist": artist,
+                "title": title,
+                "path": rel_path,
+                "size_mb": round(new_path.stat().st_size / 1_048_576, 1),
+            })
+            ok += 1
 
     # Safety net: renombrar archivos huérfanos con nombre de video ID
     orphans, manifest = _rename_id_files(
@@ -505,9 +604,11 @@ def _run_spotify_download(
     quality: str,
     limit: int | None,
     playlist_folder: bool,
+    max_path_length: int = MAX_SAFE_PATH_LENGTH,
 ) -> bool:
     """Resuelve una URL de Spotify, luego descarga cada pista desde YouTube."""
 
+    set_max_safe_path_length(max_path_length)
     if _stop_event.is_set():
         _emit("log", {"msg": "⏹ Descarga detenida por el usuario"})
         return True
@@ -597,7 +698,10 @@ def _run_spotify_download(
                 _emit("log", {"msg": "  ✅ Convirtiendo a MP3…"})
 
         # Saltar si el archivo ya existe (resume tras interrupción)
-        expected_path = dest_dir / _safe_filename(f"{artist} - {name}.mp3")
+        try:
+            expected_path = _safe_track_path(dest_dir, artist, name)
+        except ValueError:
+            expected_path = dest_dir / f"{artist} - {name}.mp3"
         if expected_path.exists():
             _emit("log", {"msg": f"  ⏭ Ya existe: {artist} - {name}"})
             _emit("track_done", {
@@ -712,27 +816,34 @@ def _run_spotify_download(
             _emit("log", {"msg": f"  ⚠ Archivo no generado (DRM o sin resultado): {artist} - {name}"})
             continue
 
-        filename = _safe_filename(f"{artist} - {name}.mp3")
-        new_path = dest_dir / filename
+        try:
+            new_path = _safe_track_path(dest_dir, artist, name)
+        except ValueError as exc:
+            _emit("log", {"msg": f"  ⚠ {exc}"})
+            continue
         counter = 1
         while new_path.exists() and new_path != tmp_mp3:
-            new_path = dest_dir / _safe_filename(f"{artist} - {name} ({counter}).mp3")
+            try:
+                new_path = _safe_track_path(dest_dir, artist, name, counter=counter)
+            except ValueError as exc:
+                _emit("log", {"msg": f"  ⚠ {exc}"})
+                break
             counter += 1
+        else:
+            tmp_mp3.rename(new_path)
+            _write_spotify_tags(new_path, track, idx if is_playlist else None)
+            _cleanup_temp_source_files(DOWNLOADS_DIR, video_id)
 
-        tmp_mp3.rename(new_path)
-        _write_spotify_tags(new_path, track, idx if is_playlist else None)
-        _cleanup_temp_source_files(DOWNLOADS_DIR, video_id)
-
-        rel_path = str(new_path.relative_to(DOWNLOADS_DIR))
-        _emit("track_done", {
-            "index": idx,
-            "total": total,
-            "artist": artist,
-            "title": name,
-            "path": rel_path,
-            "size_mb": round(new_path.stat().st_size / 1_048_576, 1),
-        })
-        ok += 1
+            rel_path = str(new_path.relative_to(DOWNLOADS_DIR))
+            _emit("track_done", {
+                "index": idx,
+                "total": total,
+                "artist": artist,
+                "title": name,
+                "path": rel_path,
+                "size_mb": round(new_path.stat().st_size / 1_048_576, 1),
+            })
+            ok += 1
 
     label = "Playlist" if kind == "playlist" else ("Álbum" if kind == "album" else "Canción")
     _emit("log", {"msg": f"🎉 {label} de Spotify: {ok}/{total} descargadas"})

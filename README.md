@@ -174,6 +174,9 @@ yt-stream-mp3/
 ## ⚠️ Notas
 
 - Los archivos MP3 se guardan con nombre limpio y metadatos (artista/título) cuando están disponibles.
+- Si un título o una playlist es demasiado largo para el sistema de archivos, el nombre se recorta de forma automática priorizando `artista/grupo - canción` y conserva un sufijo hash para evitar colisiones.
+- El límite total de ruta puede ajustarse con `--max-path-length` en CLI, con la variable `YT_STREAM_MP3_MAX_PATH_LENGTH`, o directamente desde la interfaz web y la GUI.
+- La interfaz web y la GUI comparten `~/.yt-stream-mp3-settings.json` para recordar la longitud máxima de ruta, la carpeta de salida, el último modo usado, la última calidad usada, el último límite de canciones, el estado de `Crear subcarpeta por playlist`, un historial corto de límites recientes y un historial corto de carpetas de salida recientes.
 - Los temporales de descarga (por ejemplo `.webm`, `.m4a`, `.opus`) se eliminan al finalizar la conversión.
 - Si YouTube bloquea un video por derechos de autor, la app mostrará error y ese video no podrá descargarse.
 - Respetar los términos de uso de YouTube. Usar solo para contenido con licencia libre o de uso personal.

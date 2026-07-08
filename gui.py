@@ -11,18 +11,40 @@ import sys
 import os
 from pathlib import Path
 import customtkinter as ctk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
+
+from settings_store import (
+    DEFAULT_MAX_PATH_LENGTH,
+    DEFAULT_LAST_SOURCE,
+    DEFAULT_LAST_QUALITY,
+    load_last_playlist_folder,
+    load_last_limit,
+    load_recent_output_dirs,
+    load_recent_limits,
+    load_output_dir,
+    load_last_source,
+    load_last_quality,
+    load_max_path_length,
+    save_last_limit,
+    save_last_playlist_folder,
+    save_output_dir,
+    save_last_source,
+    save_last_quality,
+    save_max_path_length,
+)
 
 # Motor de descarga
 from yt_mp3 import (
+    MAX_SAFE_PATH_LENGTH,
     _cleanup_temp_source_files,
     _determine_dest_dir,
     _extract_flat,
     _incremental_setup,
     _parse_artist_title,
     _rename_id_files,
-    _safe_filename,
+    _safe_track_path,
     _save_manifest,
+    set_max_safe_path_length,
     _write_id3_tags,
 )
 import yt_dlp
@@ -64,6 +86,14 @@ MUTED    = "#8888aa"
 GREEN    = "#4caf7d"
 SPOTIFY  = "#1db954"   # Spotify brand green
 SPOTIFY2 = "#1ed760"
+
+QUALITY_OPTIONS = {
+    "64": "64 kbps — Bajo",
+    "128": "128 kbps — Normal",
+    "192": "192 kbps — Alta",
+    "256": "256 kbps — Muy alta",
+    "320": "320 kbps — Máxima",
+}
 
 DOWNLOADS_DEFAULT = Path(__file__).parent / "descargas"
 
@@ -117,8 +147,10 @@ def _write_spotify_tags_gui(path: Path, track: dict, track_number: int | None = 
 
 def run_spotify_download(url, quality, limit, playlist_folder, output_dir,
                          on_log, on_progress, on_track_done, on_finish,
-                         stop_event: threading.Event | None = None):
+                         stop_event: threading.Event | None = None,
+                         max_path_length=MAX_SAFE_PATH_LENGTH):
     """Descarga una canción/álbum/playlist de Spotify buscando en YouTube."""
+    set_max_safe_path_length(max_path_length)
     if not _SPOTIFY_AVAILABLE:
         on_log("❌ spotify_resolver no disponible. Instala: pip install requests")
         on_finish(0)
@@ -237,28 +269,37 @@ def run_spotify_download(url, quality, limit, playlist_folder, output_dir,
             on_log(f"  ⚠ Archivo no generado: {artist} - {name}")
             continue
 
-        filename = _safe_filename(f"{artist} - {name}.mp3")
-        new_path = dest_dir / filename
+        try:
+            new_path = _safe_track_path(dest_dir, artist, name)
+        except ValueError as exc:
+            on_log(f"  ⚠ {exc}")
+            continue
         counter = 1
         while new_path.exists() and new_path != tmp_mp3:
-            new_path = dest_dir / _safe_filename(f"{artist} - {name} ({counter}).mp3")
+            try:
+                new_path = _safe_track_path(dest_dir, artist, name, counter=counter)
+            except ValueError as exc:
+                on_log(f"  ⚠ {exc}")
+                break
             counter += 1
+        else:
+            tmp_mp3.rename(new_path)
+            _write_spotify_tags_gui(new_path, track, idx if is_col else None)
+            _cleanup_temp_source_files(output_dir, video_id)
 
-        tmp_mp3.rename(new_path)
-        _write_spotify_tags_gui(new_path, track, idx if is_col else None)
-        _cleanup_temp_source_files(output_dir, video_id)
-
-        size_mb = round(new_path.stat().st_size / 1_048_576, 1)
-        on_track_done(artist, name, size_mb, str(new_path))
-        ok += 1
+            size_mb = round(new_path.stat().st_size / 1_048_576, 1)
+            on_track_done(artist, name, size_mb, str(new_path))
+            ok += 1
 
     label = "Playlist" if kind == "playlist" else ("Álbum" if kind == "album" else "Canción")
     on_log(f"🎉 {label} de Spotify: {ok}/{total} descargadas")
     on_finish(ok)
 
 def run_download(url, quality, limit, playlist_folder, output_dir,
-                 on_log, on_progress, on_track_done, on_finish):
+                 on_log, on_progress, on_track_done, on_finish,
+                 max_path_length=MAX_SAFE_PATH_LENGTH):
     """Ejecuta la descarga en un hilo separado y envía callbacks a la GUI."""
+    set_max_safe_path_length(max_path_length)
     try:
         on_log(f"🔍 Analizando URL…")
         flat_info, flat_entries = _extract_flat(url, limit)
@@ -350,24 +391,31 @@ def run_download(url, quality, limit, playlist_folder, output_dir,
                 continue
 
             artist, title = _parse_artist_title(entry)
-            filename = _safe_filename(f"{artist} - {title}.mp3")
-            new_path = dest_dir / filename
+            try:
+                new_path = _safe_track_path(dest_dir, artist, title)
+            except ValueError as exc:
+                on_log(f"  ⚠ {exc}")
+                continue
             counter = 1
             while new_path.exists() and new_path != tmp_mp3:
-                new_path = dest_dir / _safe_filename(f"{artist} - {title} ({counter}).mp3")
+                try:
+                    new_path = _safe_track_path(dest_dir, artist, title, counter=counter)
+                except ValueError as exc:
+                    on_log(f"  ⚠ {exc}")
+                    break
                 counter += 1
+            else:
+                tmp_mp3.rename(new_path)
+                _write_id3_tags(new_path, entry, idx if is_playlist else None)
+                _cleanup_temp_source_files(output_dir, video_id)
 
-            tmp_mp3.rename(new_path)
-            _write_id3_tags(new_path, entry, idx if is_playlist else None)
-            _cleanup_temp_source_files(output_dir, video_id)
+                # Registrar en manifiesto
+                manifest[video_id] = str(new_path.relative_to(dest_dir))
+                _save_manifest(dest_dir, manifest)
 
-            # Registrar en manifiesto
-            manifest[video_id] = str(new_path.relative_to(dest_dir))
-            _save_manifest(dest_dir, manifest)
-
-            size_mb = round(new_path.stat().st_size / 1_048_576, 1)
-            on_track_done(artist, title, size_mb, str(new_path))
-            ok += 1
+                size_mb = round(new_path.stat().st_size / 1_048_576, 1)
+                on_track_done(artist, title, size_mb, str(new_path))
+                ok += 1
 
         # Safety net: renombrar archivos huérfanos con nombre de video ID
         orphans, manifest = _rename_id_files(
@@ -406,12 +454,18 @@ class App(ctk.CTk):
         self.minsize(560, 640)
         self.configure(fg_color=BG)
 
-        self._output_dir = DOWNLOADS_DEFAULT
+        self._output_dir = load_output_dir(DOWNLOADS_DEFAULT)
         self._output_dir.mkdir(exist_ok=True)
         self._downloading = False
         self._files: list[dict] = []
-        self._source = 'youtube'        # 'youtube' | 'spotify'
+        self._source = load_last_source() or DEFAULT_LAST_SOURCE
         self._stop_event = threading.Event()
+        self._max_path_length = load_max_path_length()
+        self._quality = load_last_quality()
+        self._limit = load_last_limit()
+        self._recent_limits = load_recent_limits()
+        self._recent_output_dirs = load_recent_output_dirs()
+        self._playlist_folder = load_last_playlist_folder()
 
         self._build_ui()
         self._load_files()
@@ -479,16 +533,15 @@ class App(ctk.CTk):
         ctk.CTkLabel(form, text="Calidad", text_color=MUTED,
                      font=ctk.CTkFont(size=12)
                      ).grid(row=3, column=0, padx=18, pady=(0, 2), sticky="w")
-        self.quality_var = ctk.StringVar(value="192 kbps — Alta")
+        self.quality_var = ctk.StringVar(value=QUALITY_OPTIONS.get(self._quality, QUALITY_OPTIONS[DEFAULT_LAST_QUALITY]))
         self.quality_menu = ctk.CTkOptionMenu(
             form,
-            values=["64 kbps — Bajo", "128 kbps — Normal",
-                    "192 kbps — Alta", "256 kbps — Muy alta",
-                    "320 kbps — Máxima"],
+            values=list(QUALITY_OPTIONS.values()),
             variable=self.quality_var,
             fg_color=SURFACE, button_color=ACCENT,
             button_hover_color=ACCENT2, text_color=TEXT,
-            font=ctk.CTkFont(size=12))
+            font=ctk.CTkFont(size=12),
+            command=self._persist_quality)
         self.quality_menu.grid(row=4, column=0, padx=18,
                                pady=(0, 12), sticky="ew")
 
@@ -500,32 +553,76 @@ class App(ctk.CTk):
             form, placeholder_text="Sin límite",
             height=36, fg_color=SURFACE, border_color=BORDER,
             text_color=TEXT, font=ctk.CTkFont(size=12))
+        if self._limit:
+            self.limit_entry.insert(0, str(self._limit))
         self.limit_entry.grid(row=4, column=1, padx=8,
                               pady=(0, 12), sticky="ew")
+        self.limit_entry.bind("<FocusOut>", lambda _e: self._persist_limit())
+        self.limit_entry.bind("<Return>", lambda _e: self._persist_limit())
+        self.limit_history = ttk.Combobox(
+            form,
+            values=[str(v) for v in self._recent_limits],
+            width=12,
+            state="normal",
+        )
+        self.limit_history.grid(row=4, column=2, padx=(4, 18), pady=(0, 12), sticky="ew")
+        self.limit_history.bind("<<ComboboxSelected>>", self._apply_limit_history)
+        self._sync_limit_history()
+
+        # Longitud máxima de ruta
+        ctk.CTkLabel(form, text="Longitud máxima de ruta",
+                     text_color=MUTED, font=ctk.CTkFont(size=12)
+                     ).grid(row=5, column=0, columnspan=3,
+                            padx=18, pady=(0, 2), sticky="w")
+        self.max_path_entry = ctk.CTkEntry(
+            form, placeholder_text=str(MAX_SAFE_PATH_LENGTH),
+            height=36, fg_color=SURFACE, border_color=BORDER,
+            text_color=TEXT, font=ctk.CTkFont(size=12))
+        max_path_default = str(self._max_path_length)
+        self.max_path_entry.insert(0, max_path_default)
+        self.max_path_entry.grid(row=6, column=0, columnspan=3,
+                                 padx=18, pady=(0, 12), sticky="ew")
+        self.max_path_entry.bind("<FocusOut>", lambda _e: self._persist_settings())
+        self.max_path_entry.bind("<Return>", lambda _e: self._persist_settings())
 
         # Carpeta salida
         ctk.CTkLabel(form, text="Carpeta de salida",
                      text_color=MUTED, font=ctk.CTkFont(size=12)
-                     ).grid(row=3, column=2, padx=(8, 18), pady=(0, 2), sticky="w")
+                     ).grid(row=7, column=0, columnspan=3,
+                            padx=(18, 18), pady=(0, 2), sticky="w")
+        self.output_history = ttk.Combobox(
+            form,
+            values=[str(v) for v in self._recent_output_dirs],
+            state="normal",
+            width=40,
+        )
+        self.output_history.grid(row=8, column=0, columnspan=2,
+                                 padx=(18, 8), pady=(0, 12), sticky="ew")
+        self.output_history.bind("<<ComboboxSelected>>", self._apply_output_history)
+        self.output_history.bind("<FocusOut>", lambda _e: self._persist_output_dir())
+        self.output_history.bind("<Return>", lambda _e: self._persist_output_dir())
+        if self._output_dir:
+            self.output_history.set(str(self._output_dir))
         self.folder_btn = ctk.CTkButton(
-            form, text="📂 descargas",
+            form, text="📂",
             fg_color=SURFACE, hover_color=BORDER, text_color=TEXT,
-            border_width=1, border_color=BORDER, height=36,
+            border_width=1, border_color=BORDER, height=36, width=52,
             font=ctk.CTkFont(size=11),
             command=self._pick_folder)
-        self.folder_btn.grid(row=4, column=2, padx=(8, 18),
-                             pady=(0, 12), sticky="ew")
+        self.folder_btn.grid(row=8, column=2,
+                             padx=(0, 18), pady=(0, 12), sticky="ew")
 
         # Toggle subcarpeta playlist
         tog_row = ctk.CTkFrame(form, fg_color="transparent")
-        tog_row.grid(row=5, column=0, columnspan=3,
+        tog_row.grid(row=9, column=0, columnspan=3,
                      padx=18, pady=(0, 14), sticky="w")
-        self.playlist_folder_var = ctk.BooleanVar(value=True)
+        self.playlist_folder_var = ctk.BooleanVar(value=self._playlist_folder)
         ctk.CTkSwitch(tog_row, text="Crear subcarpeta por playlist",
                       variable=self.playlist_folder_var,
                       progress_color=ACCENT,
                       text_color=MUTED,
-                      font=ctk.CTkFont(size=12)).pack(side="left")
+                      font=ctk.CTkFont(size=12),
+                      command=self._persist_playlist_folder).pack(side="left")
 
         # Botón descargar
         self.dl_btn = ctk.CTkButton(
@@ -534,7 +631,7 @@ class App(ctk.CTk):
             text_color="white",
             font=ctk.CTkFont(size=14, weight="bold"),
             command=self._start_download)
-        self.dl_btn.grid(row=6, column=0, columnspan=3,
+        self.dl_btn.grid(row=10, column=0, columnspan=3,
                          padx=18, pady=(0, 18), sticky="ew")
 
         # ── Progress card ───────────────────────────────────────────────
@@ -627,6 +724,7 @@ class App(ctk.CTk):
     def _set_source(self, src: str):
         """Cambia entre fuente YouTube y Spotify."""
         self._source = src
+        save_last_source(src)
         if src == 'spotify':
             self.btn_sp.configure(fg_color=SPOTIFY, hover_color=SPOTIFY2,
                                   text_color="white", border_width=0)
@@ -654,10 +752,72 @@ class App(ctk.CTk):
         path = filedialog.askdirectory(title="Selecciona carpeta de salida",
                                        initialdir=self._output_dir)
         if path:
-            self._output_dir = Path(path)
-            short = self._output_dir.name or str(self._output_dir)
-            self.folder_btn.configure(text=f"📂 {short[:22]}")
+            self.output_history.set(path)
+            self._persist_output_dir()
             self._load_files()
+
+    def _persist_output_dir(self):
+        output_raw = self.output_history.get().strip()
+        if not output_raw:
+            return self._output_dir
+        self._output_dir = save_output_dir(Path(output_raw))
+        self._output_dir.mkdir(parents=True, exist_ok=True)
+        short = self._output_dir.name or str(self._output_dir)
+        self.folder_btn.configure(text=f"📂 {short[:10]}")
+        self._recent_output_dirs = load_recent_output_dirs()
+        self._sync_output_history()
+        return self._output_dir
+
+    def _persist_playlist_folder(self):
+        self._playlist_folder = save_last_playlist_folder(self.playlist_folder_var.get())
+        return self._playlist_folder
+
+    def _sync_output_history(self):
+        values = [str(v) for v in self._recent_output_dirs]
+        self.output_history.configure(values=values)
+        current = str(self._output_dir)
+        if current and self.output_history.get().strip() != current:
+            self.output_history.set(current)
+
+    def _apply_output_history(self, _event=None):
+        selected = self.output_history.get().strip()
+        if not selected:
+            return
+        self._persist_output_dir()
+
+    def _persist_settings(self):
+        max_path_raw = self.max_path_entry.get().strip()
+        max_path_length = int(max_path_raw) if max_path_raw.isdigit() else DEFAULT_MAX_PATH_LENGTH
+        self._max_path_length = save_max_path_length(max_path_length)
+        return max_path_length
+
+    def _persist_limit(self):
+        limit_raw = self.limit_entry.get().strip()
+        limit = int(limit_raw) if limit_raw.isdigit() else None
+        self._limit = save_last_limit(limit)
+        self._recent_limits = load_recent_limits()
+        self._sync_limit_history()
+        return self._limit
+
+    def _sync_limit_history(self):
+        values = [str(v) for v in self._recent_limits]
+        self.limit_history.configure(values=values)
+
+    def _apply_limit_history(self, _event=None):
+        selected = str(self.limit_history.get()).strip()
+        if not selected.isdigit():
+            return
+        self.limit_entry.delete(0, "end")
+        self.limit_entry.insert(0, selected)
+        self._persist_limit()
+
+    def _persist_quality(self, selected: str | None = None):
+        value = (selected or self.quality_var.get()).split()[0]
+        if value not in QUALITY_OPTIONS:
+            value = DEFAULT_LAST_QUALITY
+        self._quality = save_last_quality(value)
+        self.quality_var.set(QUALITY_OPTIONS[self._quality])
+        return self._quality
 
     def _start_download(self):
         if self._downloading:
@@ -670,8 +830,15 @@ class App(ctk.CTk):
             return
 
         quality = self.quality_var.get().split()[0]  # "192"
+        quality = self._persist_quality(quality)
         limit_raw = self.limit_entry.get().strip()
         limit = int(limit_raw) if limit_raw.isdigit() else None
+        self._limit = save_last_limit(limit)
+        self._recent_limits = load_recent_limits()
+        self._sync_limit_history()
+        self._persist_output_dir()
+        self._persist_playlist_folder()
+        max_path_length = self._persist_settings()
         playlist_folder = self.playlist_folder_var.get()
 
         self._downloading = True
@@ -688,19 +855,19 @@ class App(ctk.CTk):
             threading.Thread(
                 target=run_spotify_download,
                 args=(url, quality, limit, playlist_folder,
-                      self._output_dir,
-                      self._cb_log, self._cb_progress,
+                      self._output_dir, self._cb_log, self._cb_progress,
                       self._cb_track_done, self._cb_finish,
                       self._stop_event),
+                kwargs={"max_path_length": max_path_length},
                 daemon=True
             ).start()
         else:
             threading.Thread(
                 target=run_download,
                 args=(url, quality, limit, playlist_folder,
-                      self._output_dir,
-                      self._cb_log, self._cb_progress,
+                      self._output_dir, self._cb_log, self._cb_progress,
                       self._cb_track_done, self._cb_finish),
+                kwargs={"max_path_length": max_path_length},
                 daemon=True
             ).start()
 

@@ -286,7 +286,20 @@
     </div>
     <div>
       <label for="limit">Límite de canciones</label>
-      <input id="limit" type="number" min="1" placeholder="Sin límite" />
+      <input id="limit" type="number" min="1" placeholder="Sin límite" list="limitHistory" />
+      <datalist id="limitHistory"></datalist>
+    </div>
+  </div>
+
+  <div class="row" style="margin-top:10px;">
+    <div>
+      <label for="maxPathLength">Longitud máxima de ruta</label>
+      <input id="maxPathLength" type="number" min="64" value="240" />
+    </div>
+    <div>
+      <label for="outputDir">Carpeta de salida</label>
+      <input id="outputDir" type="text" placeholder="./descargas" list="outputDirHistory" />
+      <datalist id="outputDirHistory"></datalist>
     </div>
   </div>
 
@@ -386,7 +399,107 @@
     // "Descargar playlist completa" no aplica a Spotify (se detecta automáticamente)
     document.getElementById('fullPlaylistRow').style.display =
       src === 'spotify' ? 'none' : 'flex';
+    saveSettings();
   }
+
+  function applyFolderState(enabled) {
+    folderEnabled = !!enabled;
+    document.getElementById('folderToggle').classList.toggle('on', folderEnabled);
+  }
+
+  function renderLimitHistory(values) {
+    const datalist = document.getElementById('limitHistory');
+    datalist.innerHTML = '';
+    (values || []).forEach((value) => {
+      if (!/^\d+$/.test(String(value || ''))) return;
+      const option = document.createElement('option');
+      option.value = String(value);
+      datalist.appendChild(option);
+    });
+  }
+
+  function renderOutputHistory(values) {
+    const datalist = document.getElementById('outputDirHistory');
+    datalist.innerHTML = '';
+    (values || []).forEach((value) => {
+      if (typeof value !== 'string' || !value.trim()) return;
+      const option = document.createElement('option');
+      option.value = value;
+      datalist.appendChild(option);
+    });
+  }
+
+  async function loadSettings() {
+    try {
+      const resp = await fetch('/settings');
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data && /^\d+$/.test(String(data.max_path_length || ''))) {
+        document.getElementById('maxPathLength').value = data.max_path_length;
+      }
+      if (data && typeof data.output_dir === 'string' && data.output_dir.trim()) {
+        document.getElementById('outputDir').value = data.output_dir;
+      }
+      if (data && Array.isArray(data.recent_output_dirs)) {
+        renderOutputHistory(data.recent_output_dirs);
+      }
+      if (data && typeof data.last_playlist_folder === 'boolean') {
+        applyFolderState(data.last_playlist_folder);
+      }
+      if (data && /^\d+$/.test(String(data.last_quality || ''))) {
+        document.getElementById('quality').value = data.last_quality;
+      }
+      if (data && (data.last_limit === null || /^\d+$/.test(String(data.last_limit || '')))) {
+        document.getElementById('limit').value = data.last_limit || '';
+      }
+      if (data && Array.isArray(data.recent_limits)) {
+        renderLimitHistory(data.recent_limits);
+      }
+      if (data && (data.last_source === 'spotify' || data.last_source === 'youtube')) {
+        setSource(data.last_source, { clearUrl: false });
+      }
+    } catch (_) {
+      // If the backend is unavailable, keep the default shown in the input.
+    }
+  }
+
+  async function saveSettings() {
+    const maxPathLength = parseInt(document.getElementById('maxPathLength').value, 10) || 240;
+    const outputDir = document.getElementById('outputDir').value.trim();
+    const quality = document.getElementById('quality').value || '192';
+    const limitRaw = document.getElementById('limit').value.trim();
+    const payload = {
+      max_path_length: maxPathLength,
+      last_source: currentSource,
+      last_quality: quality,
+      last_limit: limitRaw ? parseInt(limitRaw, 10) : null,
+      last_playlist_folder: folderEnabled,
+    };
+    if (outputDir) payload.output_dir = outputDir;
+    try {
+      await fetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    } catch (_) {
+      // Persistencia best-effort.
+    }
+  }
+
+  loadSettings();
+  document.getElementById('maxPathLength').addEventListener('input', function () {
+    saveSettings();
+  });
+  document.getElementById('outputDir').addEventListener('input', function () {
+    saveSettings();
+  });
+  document.getElementById('quality').addEventListener('change', function () {
+    saveSettings();
+  });
+  document.getElementById('limit').addEventListener('input', function () {
+    saveSettings();
+  });
 
   // Auto-detect source when user types or pastes a URL
   document.getElementById('url').addEventListener('input', function () {
@@ -400,8 +513,8 @@
   });
 
   function toggleFolder() {
-    folderEnabled = !folderEnabled;
-    document.getElementById('folderToggle').classList.toggle('on', folderEnabled);
+    applyFolderState(!folderEnabled);
+    saveSettings();
   }
 
   function toggleFullPlaylist() {
@@ -421,6 +534,8 @@
 
     const quality = document.getElementById('quality').value;
     const limit = parseInt(document.getElementById('limit').value) || 0;
+    const maxPathLength = parseInt(document.getElementById('maxPathLength').value) || 240;
+    saveSettings();
 
     setDownloading(true);
     clearLog();
@@ -435,6 +550,7 @@
 
     socket.emit('start_download', {
       url, quality, limit,
+      max_path_length: maxPathLength,
       playlist_folder: folderEnabled,
       full_playlist: fullPlaylistEnabled,
     });

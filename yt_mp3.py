@@ -8,6 +8,8 @@ Instalar dependencias:
 """
 
 import json
+import hashlib
+import os
 import re
 import sys
 import tempfile
@@ -38,6 +40,13 @@ _TITLE_NOISE = re.compile(
 _current_track: dict = {"index": 0, "total": 0}
 
 MANIFEST_FILE = ".yt_manifest.json"
+MAX_SAFE_PATH_LENGTH = int(os.getenv("YT_STREAM_MP3_MAX_PATH_LENGTH", "240"))
+
+
+def set_max_safe_path_length(value: int) -> None:
+    """Ajusta el límite total de longitud de ruta usado por el motor."""
+    global MAX_SAFE_PATH_LENGTH
+    MAX_SAFE_PATH_LENGTH = max(64, int(value))
 
 # YouTube video IDs: 11 chars, base64url alphabet
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -109,10 +118,18 @@ def _determine_dest_dir(
 ) -> Path:
     """Calcula el directorio destino a partir de la info plana."""
     if is_playlist and playlist_folder:
+        playlist_title = flat_info.get("title") or flat_info.get("playlist_title") or "Playlist"
+        base_budget = MAX_SAFE_PATH_LENGTH - len(str(output_dir)) - 1
         folder_name = _safe_filename(
-            flat_info.get("title") or flat_info.get("playlist_title") or "Playlist"
+            playlist_title,
+            max_length=max(16, min(120, base_budget - 48)),
         )
+        if not folder_name:
+            folder_name = _safe_filename(playlist_title, max_length=24) or "Playlist"
         dest = output_dir / folder_name
+        if len(str(dest)) > MAX_SAFE_PATH_LENGTH:
+            short_name = _safe_filename(playlist_title, max_length=12) or "PL"
+            dest = output_dir / short_name
         dest.mkdir(exist_ok=True)
         return dest
     return output_dir
@@ -163,13 +180,16 @@ def _incremental_setup(
         if vid in manifest:
             continue
         artist, title = _parse_artist_title(entry)
-        expected_name = _safe_filename(f"{artist} - {title}.mp3")
+        try:
+            expected_name = _safe_track_path(dest_dir, artist, title).name
+        except ValueError:
+            continue
         # Buscar en dest_dir y variantes con sufijo (counter)
         if (dest_dir / expected_name).exists():
             manifest[vid] = expected_name
         else:
             # Buscar cualquier archivo en dest_dir que empiece igual (ignora sufijos de counter)
-            stem = _safe_filename(f"{artist} - {title}")
+            stem = expected_name.removesuffix(".mp3")
             for existing in dest_dir.glob(f"{stem}*.mp3"):
                 manifest[vid] = existing.name
                 break
@@ -268,8 +288,12 @@ def _rename_id_files(
 
         artist, title = _parse_artist_title(info_like)
 
-        filename = _safe_filename(f"{artist} - {title}.mp3")
-        new_path = dest_dir / filename
+        try:
+            new_path = _safe_track_path(dest_dir, artist, title)
+        except ValueError as exc:
+            if log_fn:
+                log_fn(f"  ⚠  {exc}")
+            continue
 
         # Si ya existe con el mismo nombre, es un duplicado
         if new_path.exists() and new_path != mp3:
@@ -332,9 +356,78 @@ def _parse_artist_title(info: dict) -> tuple[str, str]:
     return artist, _clean_title(raw_title)
 
 
-def _safe_filename(name: str) -> str:
-    """Elimina caracteres no válidos en nombres de archivo."""
-    return re.sub(r'[<>:"/\\|?*]', "", name).strip()
+def _safe_filename(name: str, max_length: int | None = 180) -> str:
+    """Elimina caracteres no válidos y acorta el nombre si hace falta.
+
+    El sufijo hash mantiene estabilidad entre ejecuciones y reduce colisiones
+    cuando varios títulos largos se recortan al mismo prefijo.
+    """
+    cleaned = re.sub(r'[<>:"/\\|?*]', "", name)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+
+    if not cleaned or max_length is None or len(cleaned) <= max_length:
+        return cleaned
+
+    stem, ext = os.path.splitext(cleaned)
+    digest = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:8]
+
+    if ext:
+        # Reservar espacio para "~" + hash + extensión.
+        budget = max_length - len(ext) - 9
+        if budget < 1:
+            return f"{digest}{ext}"[:max_length]
+        trimmed = stem[:budget].rstrip(" ._-")
+        return f"{trimmed}~{digest}{ext}"
+
+    budget = max_length - 9
+    if budget < 1:
+        return digest[:max_length]
+
+    trimmed = cleaned[:budget].rstrip(" ._-")
+    return f"{trimmed}~{digest}"
+
+
+def _safe_track_path(
+    dest_dir: Path,
+    artist: str,
+    title: str,
+    max_total_length: int = MAX_SAFE_PATH_LENGTH,
+    counter: int | None = None,
+) -> Path:
+    """Construye una ruta `Artista - Título.mp3` preservando ambos campos."""
+    if counter is not None:
+        title = f"{title} ({counter})"
+
+    ext = ".mp3"
+    sep = " - "
+    path_budget = max_total_length - len(str(dest_dir)) - 1
+    if path_budget < len(ext) + len(sep) + 4:
+        # Si la carpeta ya consume casi todo el presupuesto, caer a nombres mínimos.
+        return dest_dir / f"{_safe_filename(artist, max_length=4)}{sep}{_safe_filename(title, max_length=4)}{ext}"
+
+    core_budget = path_budget - len(ext) - len(sep)
+    artist_budget = max(4, min(60, core_budget // 3))
+    title_budget = max(4, core_budget - artist_budget)
+
+    # Ajuste automático: recortar primero el título y luego el artista hasta encajar.
+    while True:
+        safe_artist = _safe_filename(artist, max_length=artist_budget)
+        safe_title = _safe_filename(title, max_length=title_budget)
+        candidate = dest_dir / f"{safe_artist}{sep}{safe_title}{ext}"
+        if len(str(candidate)) <= max_total_length:
+            return candidate
+
+        if title_budget > 4:
+            title_budget -= 1
+            continue
+        if artist_budget > 4:
+            artist_budget -= 1
+            continue
+
+        # Último recurso: nombres mínimos con hashes parciales.
+        artist_hash = hashlib.sha1(artist.encode("utf-8")).hexdigest()[:6]
+        title_hash = hashlib.sha1(title.encode("utf-8")).hexdigest()[:6]
+        return dest_dir / f"{artist_hash}{sep}{title_hash}{ext}"
 
 
 def _write_id3_tags(mp3_path: Path, info: dict, playlist_index: int | None = None) -> None:
@@ -436,13 +529,12 @@ def _rename_and_tag(
 ) -> Path:
     """Renombra el MP3 a 'Artista - Canción.mp3' y escribe los ID3 tags."""
     artist, title = _parse_artist_title(info)
-    filename = _safe_filename(f"{artist} - {title}.mp3")
-    new_path = dest_dir / filename
+    new_path = _safe_track_path(dest_dir, artist, title)
 
     # Si existe, añade sufijo numérico para no sobrescribir
     counter = 1
     while new_path.exists() and new_path != mp3_path:
-        new_path = dest_dir / _safe_filename(f"{artist} - {title} ({counter}).mp3")
+        new_path = _safe_track_path(dest_dir, artist, title, counter=counter)
         counter += 1
 
     mp3_path.rename(new_path)
@@ -617,14 +709,19 @@ Ejemplos:
                         help="Descargar solo las primeras N canciones de una playlist.")
     parser.add_argument("--no-playlist-folder", action="store_true",
                         help="No crear subcarpeta por playlist.")
+    parser.add_argument("--max-path-length", type=int, default=MAX_SAFE_PATH_LENGTH,
+                        metavar="N",
+                        help="Límite total de longitud de ruta (default: 240).")
 
     args = parser.parse_args()
+    set_max_safe_path_length(args.max_path_length)
     output_dir = Path(args.output).expanduser().resolve()
 
     print(f"📂  Destino  : {output_dir}")
     print(f"🎚   Calidad  : {args.quality} kbps")
     if args.limit:
         print(f"🔢  Límite   : {args.limit} canciones")
+    print(f"🧱  Ruta máx. : {MAX_SAFE_PATH_LENGTH} chars")
     print(f"🔗  URLs     : {len(args.urls)}")
 
     download(
@@ -639,4 +736,3 @@ Ejemplos:
 
 if __name__ == "__main__":
     main()
-

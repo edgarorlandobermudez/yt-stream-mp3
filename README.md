@@ -11,8 +11,11 @@ Descargador de audio en formato **MP3** desde YouTube, usando Python y `yt-dlp`.
 | Python 3.10+ | [python.org](https://www.python.org/) |
 | `yt-dlp` | `pip install -r requirements.txt` |
 | `static-ffmpeg` | `pip install -r requirements.txt` (incluye ffmpeg automáticamente) |
+| Runtime JS para YouTube | `Deno 2+` o `Node.js 20+` recomendado. La app intenta detectar uno automáticamente. |
 
 > **No necesitas instalar ffmpeg manualmente.** El paquete `static-ffmpeg` lo descarga e integra automáticamente.
+
+> **YouTube ahora requiere un runtime JavaScript compatible** para extraer algunas pistas y resolver desafíos de firma. La app intenta usar `deno` primero y luego `node`; si ninguno está disponible, mostrará un error claro antes de iniciar la descarga.
 
 ---
 
@@ -194,3 +197,16 @@ yt-stream-mp3/
 
 - Es una restricción de YouTube para ese contenido específico.
 - No es un error del botón ni del borrado local.
+
+### 3) Error de JS runtime o `HTTP Error 403: Forbidden`
+
+- Instala un runtime compatible para `yt-dlp`: `Deno 2+` o `Node.js 20+`.
+- Si ya tienes `node` pero la app sigue avisando, verifica que esté en tu `PATH` y reinicia la terminal.
+- La app usa el runtime detectado automáticamente; si no encuentra ninguno, aborta antes de seguir reintentando la descarga.
+
+### Diagnóstico integrado
+
+- Usa **🧪 Verificar entorno** para ver el runtime detectado y la versión de `yt-dlp`.
+- Usa **🔎 Diagnóstico verbose** para capturar el log detallado de `yt-dlp` sobre la URL actual.
+- Usa **🧪 Prueba segura** para validar el flujo end-to-end con un video local generado por la app.
+- La prueba segura escribe sus archivos temporales en `/tmp/yt-stream-mp3-diagnostics/` y no toca tu carpeta de descargas.

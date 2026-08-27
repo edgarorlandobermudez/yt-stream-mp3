@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import threading
+import tempfile
 from pathlib import Path
 
 import requests
@@ -50,6 +51,8 @@ from yt_mp3 import (
     _rename_id_files,
     _safe_track_path,
     _save_manifest,
+    _youtube_ydl_tuning,
+    resolve_youtube_js_runtime,
     set_max_safe_path_length,
     _write_id3_tags,
     _TITLE_NOISE,
@@ -77,6 +80,8 @@ except ImportError:
 
 DOWNLOADS_DIR = load_output_dir(Path(__file__).parent / "descargas")
 DOWNLOADS_DIR.mkdir(exist_ok=True)
+DIAGNOSTICS_DIR = Path(tempfile.gettempdir()) / "yt-stream-mp3-diagnostics"
+DIAGNOSTICS_SAMPLE_VIDEO = DIAGNOSTICS_DIR / "sample-video.mp4"
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = "yt-mp3-secret"
@@ -92,6 +97,149 @@ _download_state: dict = {"active": False, "index": 0, "total": 0, "artist": "", 
 
 def _update_state(**kwargs):
     _download_state.update(kwargs)
+
+
+def _probe_runtime_version(path: str) -> str:
+    """Devuelve la versión del runtime JS si responde al flag --version."""
+    try:
+        completed = subprocess.run(
+            [path, "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return ""
+    output = (completed.stdout or completed.stderr or "").strip()
+    return output.splitlines()[0].strip() if output else ""
+
+
+def _runtime_diagnostics() -> dict:
+    """Devuelve el runtime JS detectado y su versión."""
+    js_runtimes, runtime_warning = resolve_youtube_js_runtime()
+    runtime_name = None
+    runtime_path = None
+    runtime_version = None
+    if js_runtimes:
+        runtime_name, runtime_cfg = next(iter(js_runtimes.items()))
+        runtime_path = runtime_cfg.get("path")
+        if runtime_path:
+            runtime_version = _probe_runtime_version(runtime_path)
+    return {
+        "runtime_name": runtime_name,
+        "runtime_path": runtime_path,
+        "runtime_version": runtime_version,
+        "warning": runtime_warning,
+        "available": bool(js_runtimes),
+    }
+
+
+def _ensure_sample_video() -> Path:
+    """Crea un video de prueba local para validación segura end-to-end."""
+    DIAGNOSTICS_DIR.mkdir(parents=True, exist_ok=True)
+    if DIAGNOSTICS_SAMPLE_VIDEO.exists() and DIAGNOSTICS_SAMPLE_VIDEO.stat().st_size > 0:
+        return DIAGNOSTICS_SAMPLE_VIDEO
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=duration=1:size=320x240:rate=25",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=1000:duration=1",
+        "-shortest",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        str(DIAGNOSTICS_SAMPLE_VIDEO),
+    ]
+    completed = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if completed.returncode != 0 or not DIAGNOSTICS_SAMPLE_VIDEO.exists():
+        raise RuntimeError(
+            "No se pudo generar el video de prueba local: "
+            f"{(completed.stderr or completed.stdout or '').strip()}"
+        )
+    return DIAGNOSTICS_SAMPLE_VIDEO
+
+
+def _make_diagnostic_logger(logs: list[dict]) -> object:
+    """Logger compatible con yt-dlp que captura verbose/debug/warning/error."""
+    class _Logger:
+        def debug(self, msg):
+            text = str(msg).strip()
+            if text:
+                logs.append({"level": "debug", "msg": text})
+
+        def warning(self, msg):
+            text = str(msg).strip()
+            if text:
+                logs.append({"level": "warning", "msg": text})
+
+        def error(self, msg):
+            text = str(msg).strip()
+            if text:
+                logs.append({"level": "error", "msg": text})
+
+    return _Logger()
+
+
+def _run_yt_dlp_diagnostic(
+    url: str,
+    *,
+    download: bool,
+    output_dir: Path | None = None,
+) -> dict:
+    """Ejecuta yt-dlp con verbose capturando logs para diagnóstico."""
+    logs: list[dict] = []
+    js_runtimes, runtime_warning = resolve_youtube_js_runtime()
+    if runtime_warning:
+        logs.append({"level": "warning", "msg": runtime_warning})
+
+    opts: dict = {
+        "verbose": True,
+        "logger": _make_diagnostic_logger(logs),
+        "quiet": False,
+        "no_warnings": False,
+        "ignoreerrors": False,
+    }
+    if url.startswith("file:"):
+        opts["enable_file_urls"] = True
+    if js_runtimes:
+        opts["js_runtimes"] = js_runtimes
+
+    if download and output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        opts.update({
+            "format": "bestaudio/best",
+            "outtmpl": str(output_dir / "%(id)s.%(ext)s"),
+            "postprocessors": [
+                {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"},
+                {"key": "FFmpegMetadata", "add_metadata": True},
+            ],
+            "noplaylist": True,
+            "enable_file_urls": True,
+        })
+
+    result = {"ok": False, "logs": logs, "url": url}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=download)
+        result["ok"] = True
+        if isinstance(info, dict):
+            result["title"] = info.get("title")
+            result["id"] = info.get("id")
+    except Exception as exc:
+        result["error"] = str(exc)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -251,6 +399,46 @@ def download_status():
     return jsonify(_download_state)
 
 
+@app.route("/diagnostics/runtime")
+def runtime_diagnostics():
+    """Diagnóstico ligero del runtime JS y yt-dlp."""
+    info = _runtime_diagnostics()
+    info["yt_dlp_version"] = getattr(yt_dlp.version, "__version__", "")
+    return jsonify(info)
+
+
+@app.route("/diagnostics/verbose", methods=["POST"])
+def diagnostics_verbose():
+    """Ejecuta yt-dlp en modo verbose sin descargar, usando la URL enviada."""
+    data = request.get_json(silent=True) or {}
+    url = (data.get("url") or "").strip()
+    if not url:
+        return jsonify({"error": "url requerida"}), 400
+    result = _run_yt_dlp_diagnostic(url, download=False)
+    return jsonify(result)
+
+
+@app.route("/diagnostics/smoke", methods=["POST"])
+def diagnostics_smoke():
+    """Prueba segura end-to-end usando un video de prueba local."""
+    sample = _ensure_sample_video()
+    sample_url = sample.as_uri()
+    smoke_dir = Path(tempfile.mkdtemp(prefix="smoke-output-", dir=str(DIAGNOSTICS_DIR)))
+    result = _run_yt_dlp_diagnostic(sample_url, download=True, output_dir=smoke_dir)
+    result["sample_video"] = str(sample)
+    result["output_dir"] = str(smoke_dir)
+    if result.get("ok"):
+        result["downloaded_files"] = [str(p.relative_to(smoke_dir)) for p in smoke_dir.glob("*") if p.is_file()]
+    return jsonify(result)
+
+
+@app.route("/diagnostics/sample-video.mp4")
+def diagnostics_sample_video():
+    """Sirve el video local de prueba para validar la ruta de descarga."""
+    sample = _ensure_sample_video()
+    return send_from_directory(DIAGNOSTICS_DIR, sample.name, mimetype="video/mp4")
+
+
 @app.route("/download/<path:filepath>")
 def download_file(filepath):
     """Sirve el MP3 para descarga."""
@@ -325,6 +513,39 @@ def _emit(event: str, data: dict):
     socketio.emit(event, data)
 
 
+def _format_download_error(exc: Exception) -> str:
+    """Normaliza errores de yt-dlp para mostrar pistas accionables."""
+    message = str(exc)
+    if "HTTP Error 403" in message:
+        return (
+            f"{message}\n"
+            "Sugerencia: actualiza yt-dlp, verifica el runtime JS y, si el video sigue bloqueado, "
+            "usa cookies exportadas del navegador o prueba otra URL/client."
+        )
+    return message
+
+
+def _apply_js_runtime_opts(
+    opts: dict,
+    js_runtimes: dict[str, dict[str, str]] | None = None,
+) -> bool:
+    """Agrega el runtime JS detectado a las opciones de yt-dlp."""
+    if js_runtimes is None:
+        js_runtimes, runtime_warning = resolve_youtube_js_runtime()
+    else:
+        runtime_warning = None
+    if runtime_warning:
+        _emit("log", {"msg": runtime_warning})
+    if not js_runtimes:
+        _emit(
+            "error",
+            {"msg": "Falta runtime JS compatible; no se puede descargar desde YouTube."},
+        )
+        return False
+    opts["js_runtimes"] = js_runtimes
+    return True
+
+
 def _run_download(
     url: str,
     quality: str,
@@ -340,9 +561,23 @@ def _run_download(
     set_max_safe_path_length(max_path_length)
     _emit("log", {"msg": f"🔍 Analizando URL…"})
 
+    js_runtimes, runtime_warning = resolve_youtube_js_runtime()
+    if runtime_warning:
+        _emit("log", {"msg": runtime_warning})
+    if not js_runtimes:
+        _emit(
+            "error",
+            {"msg": "Falta runtime JS compatible; no se puede descargar desde YouTube."},
+        )
+        return False
+
     if full_playlist:
         try:
-            flat_info, flat_entries = _extract_flat(url, limit)
+            flat_info, flat_entries = _extract_flat(
+                url,
+                limit,
+                js_runtimes=js_runtimes,
+            )
         except Exception:
             flat_info, flat_entries = {}, []
 
@@ -436,6 +671,10 @@ def _run_download(
         "no_warnings": True,
         "ignoreerrors": True,
     }
+    opts.update(_youtube_ydl_tuning(js_runtimes))
+
+    if not _apply_js_runtime_opts(opts, js_runtimes=js_runtimes):
+        return False
 
     def _match_filter(_info, *, incomplete=False):
         if _stop_event.is_set():
@@ -460,7 +699,7 @@ def _run_download(
             archive_path.unlink(missing_ok=True)
         return True
     except yt_dlp.utils.DownloadError as exc:
-        _emit("error", {"msg": str(exc)})
+        _emit("error", {"msg": _format_download_error(exc)})
         if archive_path:
             archive_path.unlink(missing_ok=True)
         return False
@@ -614,6 +853,15 @@ def _run_spotify_download(
         return True
 
     _emit("log", {"msg": "🟢 Resolviendo lista de Spotify…"})
+    js_runtimes, runtime_warning = resolve_youtube_js_runtime()
+    if runtime_warning:
+        _emit("log", {"msg": runtime_warning})
+    if not js_runtimes:
+        _emit(
+            "error",
+            {"msg": "Falta runtime JS compatible; no se puede descargar desde YouTube."},
+        )
+        return False
 
     parsed = parse_spotify_url(url)
     if not parsed:
@@ -729,12 +977,11 @@ def _run_spotify_download(
             "no_warnings": True,
             "noplaylist": True,
             "ignoreerrors": True,
-            "socket_timeout": 30,
-            "retries": 3,
-            "fragment_retries": 3,
-            # Preferir cliente iOS para evitar resultados DRM de YouTube Music
-            "extractor_args": {"youtube": {"player_client": ["ios", "android"]}},
         }
+        opts.update(_youtube_ydl_tuning(js_runtimes))
+
+        if not _apply_js_runtime_opts(opts, js_runtimes=js_runtimes):
+            return False
 
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -869,6 +1116,12 @@ if __name__ == "__main__":
     print(f"  Local  :  http://localhost:5000")
     print(f"  Red    :  http://{local_ip}:5000")
     print("  (abre cualquiera de estas URLs en tu navegador)")
+    js_runtimes, runtime_warning = resolve_youtube_js_runtime()
+    if js_runtimes:
+        runtime_name, runtime_cfg = next(iter(js_runtimes.items()))
+        print(f"  JS     :  {runtime_name} -> {runtime_cfg.get('path', 'auto')}")
+    if runtime_warning:
+        print(f"  Aviso  :  {runtime_warning}")
     print("=" * 55)
 
     socketio.run(app, host="0.0.0.0", port=5000, debug=False, allow_unsafe_werkzeug=True)

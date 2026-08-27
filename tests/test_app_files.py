@@ -275,3 +275,135 @@ def test_settings_post_persists_playlist_folder(client_and_downloads):
 
     response = client.get("/settings")
     assert response.get_json()["last_playlist_folder"] is False
+
+
+def test_run_download_applies_youtube_tuning(client_and_downloads, monkeypatch):
+    _, downloads = client_and_downloads
+    captured = {}
+
+    monkeypatch.setattr(
+        app_module,
+        "resolve_youtube_js_runtime",
+        lambda: ({"deno": {"path": "/usr/bin/deno"}}, None),
+    )
+    monkeypatch.setattr(app_module._stop_event, "is_set", lambda: False)
+    monkeypatch.setattr(app_module, "_emit", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app_module, "_write_id3_tags", lambda *args, **kwargs: None)
+
+    class DummyYDL:
+        def __init__(self, opts):
+            captured.update(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def extract_info(self, url, download=True):
+            (downloads / "abc123.mp3").write_bytes(
+                b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"\x00" * 64
+            )
+            return {
+                "id": "abc123",
+                "title": "Test Song",
+                "uploader": "Test Artist",
+                "fulltitle": "Test Artist - Test Song",
+            }
+
+    monkeypatch.setattr(app_module.yt_dlp, "YoutubeDL", DummyYDL)
+
+    result = app_module._run_download(
+        "https://www.youtube.com/watch?v=abc123",
+        "192",
+        None,
+        False,
+        False,
+    )
+
+    assert result is False
+    assert captured["js_runtimes"] == {"deno": {"path": "/usr/bin/deno"}}
+    assert captured["socket_timeout"] == 30
+    assert captured["retries"] == 3
+    assert captured["fragment_retries"] == 3
+    assert captured["extractor_args"]["youtube"]["player_client"] == ["ios", "android"]
+
+
+def test_runtime_diagnostics_reports_detected_runtime(client_and_downloads, monkeypatch):
+    client, _ = client_and_downloads
+
+    monkeypatch.setattr(
+        app_module,
+        "resolve_youtube_js_runtime",
+        lambda: ({"deno": {"path": "/home/user/.deno/bin/deno"}}, None),
+    )
+    monkeypatch.setattr(app_module, "_probe_runtime_version", lambda path: "deno 2.9.6")
+
+    response = client.get("/diagnostics/runtime")
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["available"] is True
+    assert payload["runtime_name"] == "deno"
+    assert payload["runtime_path"] == "/home/user/.deno/bin/deno"
+    assert payload["runtime_version"] == "deno 2.9.6"
+    assert payload["warning"] is None
+    assert "yt_dlp_version" in payload
+
+
+def test_verbose_diagnostics_endpoint_passes_url(client_and_downloads, monkeypatch):
+    client, _ = client_and_downloads
+    captured = {}
+
+    def fake_run(url, *, download, output_dir=None):
+        captured["url"] = url
+        captured["download"] = download
+        captured["output_dir"] = output_dir
+        return {"ok": True, "logs": [{"level": "debug", "msg": "line"}], "url": url}
+
+    monkeypatch.setattr(app_module, "_run_yt_dlp_diagnostic", fake_run)
+
+    response = client.post("/diagnostics/verbose", json={"url": "https://example.com/video"})
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["ok"] is True
+    assert captured == {
+        "url": "https://example.com/video",
+        "download": False,
+        "output_dir": None,
+    }
+
+
+def test_smoke_diagnostics_uses_local_sample_video(client_and_downloads, monkeypatch, tmp_path):
+    client, _ = client_and_downloads
+    sample = tmp_path / "sample.mp4"
+    sample.write_bytes(b"video")
+    captured = {}
+
+    def fake_ensure_sample_video():
+        return sample
+
+    def fake_run(url, *, download, output_dir=None):
+        captured["url"] = url
+        captured["download"] = download
+        captured["output_dir"] = output_dir
+        return {
+            "ok": True,
+            "logs": [],
+            "downloaded_files": ["sample.mp3"],
+            "url": url,
+        }
+
+    monkeypatch.setattr(app_module, "_ensure_sample_video", fake_ensure_sample_video)
+    monkeypatch.setattr(app_module, "_run_yt_dlp_diagnostic", fake_run)
+
+    response = client.post("/diagnostics/smoke")
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["ok"] is True
+    assert captured["download"] is True
+    assert captured["output_dir"].name.startswith("smoke-output-")
+    assert captured["url"].startswith("file://")
+    assert payload["sample_video"] == str(sample)

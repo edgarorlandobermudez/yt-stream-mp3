@@ -14,6 +14,9 @@ import re
 import sys
 import tempfile
 import argparse
+import functools
+import shutil
+import subprocess
 from pathlib import Path
 
 import yt_dlp
@@ -47,6 +50,122 @@ def set_max_safe_path_length(value: int) -> None:
     """Ajusta el límite total de longitud de ruta usado por el motor."""
     global MAX_SAFE_PATH_LENGTH
     MAX_SAFE_PATH_LENGTH = max(64, int(value))
+
+
+def _runtime_version(path: str) -> str | None:
+    """Devuelve la primera línea de versión del binario, si responde."""
+    try:
+        completed = subprocess.run(
+            [path, "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+
+    output = (completed.stdout or completed.stderr or "").strip()
+    return output.splitlines()[0].strip() if output else None
+
+
+def _parse_major_version(version: str | None) -> int | None:
+    if not version:
+        return None
+    match = re.search(r"(\d+)", version)
+    return int(match.group(1)) if match else None
+
+
+def _runtime_candidates(binary_name: str) -> list[str]:
+    """Devuelve candidatos de ruta absolutos para un runtime dado."""
+    candidates: list[str] = []
+
+    if path := shutil.which(binary_name):
+        candidates.append(path)
+
+    if binary_name == "deno":
+        home_deno = Path.home() / ".deno" / "bin" / "deno"
+        if home_deno.exists():
+            candidates.append(str(home_deno))
+
+    return candidates
+
+
+def _youtube_ydl_tuning(js_runtimes: dict[str, dict[str, str]] | None = None) -> dict:
+    """Opciones comunes para descargas de YouTube en yt-dlp.
+
+    El extractor de YouTube cambia con frecuencia. Estas opciones mantienen
+    un conjunto de clientes y reintentos razonable para reducir 403 y fallos
+    transitorios, y se comparten entre la CLI y la interfaz web.
+    """
+    opts: dict = {
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["ios", "android"],
+            }
+        },
+        "socket_timeout": 30,
+        "retries": 3,
+        "fragment_retries": 3,
+    }
+    if js_runtimes:
+        opts["js_runtimes"] = js_runtimes
+    return opts
+
+
+def _format_download_error(exc: Exception) -> str:
+    """Convierte errores frecuentes de yt-dlp en mensajes más accionables."""
+    message = str(exc)
+    if "HTTP Error 403" in message:
+        return (
+            f"{message}\n"
+            "Sugerencia: actualiza yt-dlp, verifica el runtime JS y prueba con cookies "
+            "exportadas del navegador si el video sigue bloqueado."
+        )
+    return message
+
+
+@functools.lru_cache(maxsize=1)
+def resolve_youtube_js_runtime() -> tuple[dict[str, dict[str, str]], str | None]:
+    """Detecta un runtime JS usable por yt-dlp y devuelve advertencias si aplica."""
+    candidates = (
+        ("deno", ("deno",), 2, "Deno 2+"),
+        ("node", ("node",), 20, "Node.js 20+"),
+        ("quickjs", ("qjs", "quickjs"), None, "QuickJS"),
+        ("bun", ("bun",), None, "Bun"),
+    )
+
+    for runtime_name, binary_names, minimum_major, display_name in candidates:
+        for binary_name in binary_names:
+            for path in _runtime_candidates(binary_name):
+                version = _runtime_version(path)
+                major = _parse_major_version(version)
+                warning = None
+                if minimum_major is not None and major is not None and major < minimum_major:
+                    warning = (
+                        f"⚠ Se detectó {display_name} en {path} ({version or 'versión desconocida'}). "
+                        f"yt-dlp recomienda {display_name}; se usará como respaldo."
+                    )
+
+                return {runtime_name: {"path": path}}, warning
+
+    installed = []
+    for binary_name in ("deno", "node", "qjs", "quickjs", "bun"):
+        for path in _runtime_candidates(binary_name):
+            version = _runtime_version(path) or "versión desconocida"
+            installed.append(f"{binary_name} ({version})")
+            break
+
+    if installed:
+        return {}, (
+            "⚠ Se encontraron runtimes JS instalados, pero ninguno cumple el mínimo soportado. "
+            "Instala Deno 2+ o Node.js 20+ y vuelve a intentar. "
+            f"Detectados: {', '.join(installed)}."
+        )
+
+    return {}, (
+        "⚠ No se encontró un runtime JavaScript compatible para YouTube. "
+        "Instala Deno 2+ o Node.js 20+ y vuelve a intentar."
+    )
 
 # YouTube video IDs: 11 chars, base64url alphabet
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -99,9 +218,18 @@ def _write_temp_archive(existing_ids: dict[str, str]) -> Path:
     return Path(path)
 
 
-def _extract_flat(url: str, limit: int | None = None) -> tuple[dict, list[dict]]:
+def _extract_flat(
+    url: str,
+    limit: int | None = None,
+    js_runtimes: dict[str, dict[str, str]] | None = None,
+) -> tuple[dict, list[dict]]:
     """Extrae info plana de la URL (sin descargar). Retorna (info_dict, flat_entries)."""
-    opts: dict = {"quiet": True, "extract_flat": True, "ignoreerrors": True}
+    opts: dict = {
+        "quiet": True,
+        "extract_flat": True,
+        "ignoreerrors": True,
+    }
+    opts.update(_youtube_ydl_tuning(js_runtimes))
     if limit:
         opts["playlistend"] = limit
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -485,7 +613,12 @@ def _progress_hook(d: dict) -> None:
         print("\n  ✅  Descarga completa → convirtiendo a MP3…")
 
 
-def build_ydl_opts(output_dir: Path, audio_quality: str, limit: int | None) -> dict:
+def build_ydl_opts(
+    output_dir: Path,
+    audio_quality: str,
+    limit: int | None,
+    js_runtimes: dict[str, dict[str, str]] | None = None,
+) -> dict:
     # Usamos %(id)s como nombre temporal para renombrar después con el nombre correcto
     template = str(output_dir / "%(id)s.%(ext)s")
     opts: dict = {
@@ -505,6 +638,7 @@ def build_ydl_opts(output_dir: Path, audio_quality: str, limit: int | None) -> d
         "ignoreerrors": True,
         "extract_flat": False,
     }
+    opts.update(_youtube_ydl_tuning(js_runtimes))
     if limit:
         opts["playlistend"] = limit
     return opts
@@ -573,11 +707,20 @@ def download(
     limit: int | None,
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
+    js_runtimes, runtime_warning = resolve_youtube_js_runtime()
+    if runtime_warning:
+        print(runtime_warning, file=sys.stderr)
+    if not js_runtimes:
+        print(
+            "  ❌  Falta runtime JS compatible; no se puede descargar desde YouTube.",
+            file=sys.stderr,
+        )
+        return
 
     for url in urls:
         print(f"\n🔍  Analizando: {url}")
 
-        flat_info, flat_entries = _extract_flat(url, limit)
+        flat_info, flat_entries = _extract_flat(url, limit, js_runtimes=js_runtimes)
         total = len(flat_entries)
         is_playlist = total > 1
         effective = min(total, limit) if (limit and total) else total or 1
@@ -605,7 +748,12 @@ def download(
         _current_track["total"] = to_download
         _current_track["index"] = 0
 
-        opts = build_ydl_opts(output_dir, audio_quality, limit)
+        opts = build_ydl_opts(
+            output_dir,
+            audio_quality,
+            limit,
+            js_runtimes=js_runtimes,
+        )
         if archive_path:
             opts["download_archive"] = str(archive_path)
 
@@ -627,7 +775,7 @@ def download(
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=True) or {}
         except yt_dlp.utils.DownloadError as exc:
-            print(f"  ❌  Error: {exc}", file=sys.stderr)
+            print(f"  ❌  Error: {_format_download_error(exc)}", file=sys.stderr)
             if archive_path:
                 archive_path.unlink(missing_ok=True)
             continue

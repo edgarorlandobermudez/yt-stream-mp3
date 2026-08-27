@@ -90,6 +90,35 @@
       font-weight: 700; cursor: pointer; letter-spacing: .3px;
       transition: opacity .2s, transform .1s;
     }
+    .btn-secondary {
+      margin-top: 10px;
+      width: 100%;
+      padding: 13px 14px;
+      background: transparent;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: .95rem;
+      font-weight: 650;
+      cursor: pointer;
+      letter-spacing: .2px;
+      transition: border-color .2s, background .2s, transform .1s;
+    }
+    .btn-secondary:hover {
+      border-color: var(--accent);
+      background: rgba(229, 57, 53, 0.08);
+    }
+    .runtime-status {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.02);
+      color: var(--muted);
+      font-size: .85rem;
+      line-height: 1.45;
+    }
+    .runtime-status strong { color: var(--text); }
     .btn:active { transform: scale(.98); }
     .btn:disabled { opacity: .5; cursor: not-allowed; }
     .btn.downloading { background: #555; }
@@ -320,6 +349,18 @@
   <button class="btn" id="dlBtn" onclick="startDownload()">
     ⬇ Descargar MP3
   </button>
+  <button class="btn-secondary" id="diagBtn" onclick="checkEnvironment()">
+    🧪 Verificar entorno
+  </button>
+  <button class="btn-secondary" id="verboseBtn" onclick="runVerboseDiagnostics()">
+    🔎 Diagnóstico verbose
+  </button>
+  <button class="btn-secondary" id="smokeBtn" onclick="runSmokeTest()">
+    🧪 Prueba segura
+  </button>
+  <div class="runtime-status" id="runtimeStatus">
+    <strong>Entorno:</strong> verificando...
+  </div>
   <button class="btn btn-stop" id="stopBtn" onclick="stopDownload()" disabled>
     ⏹ Detener descarga
   </button>
@@ -458,6 +499,7 @@
       if (data && (data.last_source === 'spotify' || data.last_source === 'youtube')) {
         setSource(data.last_source, { clearUrl: false });
       }
+      await loadRuntimeStatus();
     } catch (_) {
       // If the backend is unavailable, keep the default shown in the input.
     }
@@ -554,6 +596,111 @@
       playlist_folder: folderEnabled,
       full_playlist: fullPlaylistEnabled,
     });
+  }
+
+  async function checkEnvironment() {
+    addLog('🧪 Verificando entorno...');
+    try {
+      const res = await fetch('/diagnostics/runtime');
+      if (!res.ok) throw new Error('No se pudo consultar el diagnóstico');
+      const data = await res.json();
+
+      if (data.warning) {
+        addLog(data.warning, 'err');
+      }
+
+      if (data.available) {
+        addLog(
+          `✅ Runtime detectado: ${data.runtime_name} ${data.runtime_version || ''} (${data.runtime_path})`,
+          'ok'
+        );
+      } else {
+        addLog('❌ No se detectó un runtime JS compatible', 'err');
+      }
+
+      if (data.yt_dlp_version) {
+        addLog(`ℹ yt-dlp: ${data.yt_dlp_version}`);
+      }
+    } catch (_) {
+      addLog('❌ No se pudo verificar el entorno', 'err');
+    }
+  }
+
+  async function loadRuntimeStatus() {
+    try {
+      const res = await fetch('/diagnostics/runtime');
+      if (!res.ok) throw new Error('No se pudo consultar el runtime');
+      const data = await res.json();
+      const node = document.getElementById('runtimeStatus');
+      if (data.available) {
+        node.innerHTML = `<strong>Entorno:</strong> ${escHtml(data.runtime_name)} ${escHtml(data.runtime_version || '')}<br><strong>Ruta:</strong> ${escHtml(data.runtime_path || '')}`;
+        node.style.color = 'var(--text)';
+      } else {
+        node.innerHTML = `<strong>Entorno:</strong> no compatible<br>${escHtml(data.warning || '')}`;
+      }
+    } catch (_) {
+      const node = document.getElementById('runtimeStatus');
+      node.innerHTML = '<strong>Entorno:</strong> no disponible';
+    }
+  }
+
+  async function runVerboseDiagnostics() {
+    const url = document.getElementById('url').value.trim();
+    if (!url) {
+      alert('Ingresa una URL para el diagnóstico verbose');
+      return;
+    }
+
+    addLog('🔎 Ejecutando diagnóstico verbose...');
+    try {
+      const res = await fetch('/diagnostics/verbose', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'No se pudo ejecutar el diagnóstico verbose');
+      }
+
+      (data.logs || []).forEach(entry => {
+        const cls = entry.level === 'error' ? 'err' : (entry.level === 'warning' ? 'err' : '');
+        addLog(entry.msg, cls);
+      });
+
+      if (data.ok) {
+        addLog('✅ Diagnóstico verbose completado', 'ok');
+      } else if (data.error) {
+        addLog(`❌ ${data.error}`, 'err');
+      }
+    } catch (err) {
+      addLog(`❌ Diagnóstico verbose falló: ${err.message}`, 'err');
+    }
+  }
+
+  async function runSmokeTest() {
+    addLog('🧪 Ejecutando prueba segura...');
+    try {
+      const res = await fetch('/diagnostics/smoke', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'No se pudo ejecutar la prueba segura');
+      }
+
+      (data.logs || []).forEach(entry => {
+        const cls = entry.level === 'error' ? 'err' : (entry.level === 'warning' ? 'err' : '');
+        addLog(entry.msg, cls);
+      });
+
+      if (data.ok) {
+        const files = Array.isArray(data.downloaded_files) ? data.downloaded_files.join(', ') : '';
+        addLog(`✅ Prueba segura completada${files ? `: ${files}` : ''}`, 'ok');
+      } else if (data.error) {
+        addLog(`❌ ${data.error}`, 'err');
+      }
+    } catch (err) {
+      addLog(`❌ Prueba segura falló: ${err.message}`, 'err');
+    }
   }
 
   function _hideResolvingBadge() {

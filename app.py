@@ -7,6 +7,7 @@ Luego abrir:  http://localhost:5000
               http://<IP-LOCAL>:5000  (desde otro dispositivo en la misma red)
 """
 
+import os
 import re
 import subprocess
 import sys
@@ -86,6 +87,14 @@ DIAGNOSTICS_SAMPLE_VIDEO = DIAGNOSTICS_DIR / "sample-video.mp4"
 app = Flask(__name__)
 app.config["SECRET_KEY"] = "yt-mp3-secret"
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
+
+
+@app.context_processor
+def inject_platform_base_path():
+    """Hace que los endpoints del frontend funcionen bajo un prefijo proxy."""
+    return {
+        "platform_base_path": os.environ.get("YT_STREAM_MP3_BASE_PATH", "").rstrip("/")
+    }
 
 # Bloqueo simple para evitar descargas simultáneas
 _download_lock = threading.Lock()
@@ -249,6 +258,12 @@ def _run_yt_dlp_diagnostic(
 @app.route("/")
 def index():
     return render_template("index.html")
+
+
+@app.route("/health")
+def health():
+    """Endpoint liviano para el gateway y el catálogo del Control Center."""
+    return jsonify({"status": "ok"})
 
 
 @app.route("/settings", methods=["GET", "POST"])
@@ -1113,8 +1128,10 @@ if __name__ == "__main__":
     print("=" * 55)
     print("  🎵  yt-stream-mp3  |  Interfaz Web")
     print("=" * 55)
-    print(f"  Local  :  http://localhost:5000")
-    print(f"  Red    :  http://{local_ip}:5000")
+    host = os.environ.get("YT_STREAM_MP3_HOST", "0.0.0.0")
+    port = int(os.environ.get("YT_STREAM_MP3_PORT", "5000"))
+    print(f"  Local  :  http://localhost:{port}")
+    print(f"  Red    :  http://{local_ip}:{port}")
     print("  (abre cualquiera de estas URLs en tu navegador)")
     js_runtimes, runtime_warning = resolve_youtube_js_runtime()
     if js_runtimes:
@@ -1124,4 +1141,4 @@ if __name__ == "__main__":
         print(f"  Aviso  :  {runtime_warning}")
     print("=" * 55)
 
-    socketio.run(app, host="0.0.0.0", port=5000, debug=False, allow_unsafe_werkzeug=True)
+    socketio.run(app, host=host, port=port, debug=False, allow_unsafe_werkzeug=True)

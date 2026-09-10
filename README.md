@@ -44,6 +44,16 @@ Luego abre en tu navegador:
 - **Mismo equipo:** http://localhost:5000
 - **Otro dispositivo en la misma red (celular, tablet):** `http://<IP-LOCAL>:5000`
 
+### Ejecución en Platform Control Center
+
+Cuando el repositorio se monta como submódulo de la consola, el launcher
+configura automáticamente `YT_STREAM_MP3_HOST=127.0.0.1` y
+`YT_STREAM_MP3_PORT=8516`. La aplicación queda disponible en:
+
+`http://localhost:8000/yt-stream-mp3/`
+
+El endpoint `GET /health` se usa para el estado de la tarjeta en el portal.
+
 > La IP local se muestra en la consola al iniciar la app.
 
 ### Funciones de la interfaz:

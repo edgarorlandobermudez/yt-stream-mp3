@@ -407,7 +407,9 @@
 </div>
 
 <script>
-  const socket = io();
+  const APP_BASE_PATH = {{ platform_base_path|tojson }};
+  const apiUrl = (path) => `${APP_BASE_PATH}${path}`;
+  const socket = io({ path: apiUrl('/socket.io') });
   let folderEnabled = true;
   let fullPlaylistEnabled = true;
   let currentSource = 'youtube';  // 'youtube' | 'spotify'
@@ -472,7 +474,7 @@
 
   async function loadSettings() {
     try {
-      const resp = await fetch('/settings');
+      const resp = await fetch(apiUrl('/settings'));
       if (!resp.ok) return;
       const data = await resp.json();
       if (data && /^\d+$/.test(String(data.max_path_length || ''))) {
@@ -519,7 +521,7 @@
     };
     if (outputDir) payload.output_dir = outputDir;
     try {
-      await fetch('/settings', {
+      await fetch(apiUrl('/settings'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -601,7 +603,7 @@
   async function checkEnvironment() {
     addLog('🧪 Verificando entorno...');
     try {
-      const res = await fetch('/diagnostics/runtime');
+      const res = await fetch(apiUrl('/diagnostics/runtime'));
       if (!res.ok) throw new Error('No se pudo consultar el diagnóstico');
       const data = await res.json();
 
@@ -628,7 +630,7 @@
 
   async function loadRuntimeStatus() {
     try {
-      const res = await fetch('/diagnostics/runtime');
+      const res = await fetch(apiUrl('/diagnostics/runtime'));
       if (!res.ok) throw new Error('No se pudo consultar el runtime');
       const data = await res.json();
       const node = document.getElementById('runtimeStatus');
@@ -653,7 +655,7 @@
 
     addLog('🔎 Ejecutando diagnóstico verbose...');
     try {
-      const res = await fetch('/diagnostics/verbose', {
+      const res = await fetch(apiUrl('/diagnostics/verbose'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url }),
@@ -681,7 +683,7 @@
   async function runSmokeTest() {
     addLog('🧪 Ejecutando prueba segura...');
     try {
-      const res = await fetch('/diagnostics/smoke', { method: 'POST' });
+      const res = await fetch(apiUrl('/diagnostics/smoke'), { method: 'POST' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data.error || 'No se pudo ejecutar la prueba segura');
@@ -763,7 +765,7 @@
   async function stopDownload() {
     socket.emit('stop_download');
     try {
-      await fetch('/download/stop', { method: 'POST' });
+      await fetch(apiUrl('/download/stop'), { method: 'POST' });
     } catch (_) {
       // Si falla HTTP, igual queda el intento por socket
     }
@@ -800,7 +802,7 @@
     if (!ok) return;
 
     try {
-      const res = await fetch('/files/clear', { method: 'POST' });
+      const res = await fetch(apiUrl('/files/clear'), { method: 'POST' });
       if (!res.ok) {
         throw new Error('No se pudo eliminar archivos');
       }
@@ -821,7 +823,7 @@
     if (!ok) return;
 
     try {
-      const res = await fetch('/files/delete', {
+      const res = await fetch(apiUrl('/files/delete'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path })
@@ -841,7 +843,7 @@
 
   // Load file list
   async function loadFiles() {
-    const res = await fetch('/files');
+    const res = await fetch(apiUrl('/files'));
     const files = await res.json();
     const container = document.getElementById('files-list');
 
@@ -880,7 +882,7 @@
             <div class="file-meta">${escHtml(artist)}${artist ? ' · ' : ''}${f.size_mb} MB</div>
           </div>
           <div class="file-actions">
-            <a class="dl-btn" href="/download/${encodeURI(f.path)}" download>⬇ Guardar</a>
+            <a class="dl-btn" href="${apiUrl('/download/' + encodeURI(f.path))}" download>⬇ Guardar</a>
             <button
               class="delete-btn"
               title="Eliminar archivo"
@@ -900,7 +902,7 @@
 
   async function openDownloadsFolder() {
     try {
-      const res = await fetch('/files/open-folder', { method: 'POST' });
+      const res = await fetch(apiUrl('/files/open-folder'), { method: 'POST' });
       if (!res.ok) throw new Error();
     } catch (_) {
       addLog('❌ No se pudo abrir la carpeta de descargas', 'err');

@@ -17,6 +17,8 @@ import argparse
 import functools
 import shutil
 import subprocess
+import unicodedata
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from pathlib import Path
 
 import yt_dlp
@@ -98,11 +100,6 @@ def _youtube_ydl_tuning(js_runtimes: dict[str, dict[str, str]] | None = None) ->
     transitorios, y se comparten entre la CLI y la interfaz web.
     """
     opts: dict = {
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["ios", "android"],
-            }
-        },
         "socket_timeout": 30,
         "retries": 3,
         "fragment_retries": 3,
@@ -110,6 +107,15 @@ def _youtube_ydl_tuning(js_runtimes: dict[str, dict[str, str]] | None = None) ->
     if js_runtimes:
         opts["js_runtimes"] = js_runtimes
     return opts
+
+
+def _canonical_playlist_url(url: str) -> str:
+    """Prefer the playlist endpoint when a watch URL also carries a list ID."""
+    parts = urlsplit(url)
+    playlist_id = (parse_qs(parts.query).get("list") or [""])[0]
+    if not playlist_id:
+        return url
+    return urlunsplit(("https", "www.youtube.com", "/playlist", urlencode({"list": playlist_id}), ""))
 
 
 def _format_download_error(exc: Exception) -> str:
@@ -484,14 +490,23 @@ def _parse_artist_title(info: dict) -> tuple[str, str]:
     return artist, _clean_title(raw_title)
 
 
+def _clean_display_text(value: str) -> str:
+    value = unicodedata.normalize("NFC", str(value or ""))
+    value = "".join(
+        char if unicodedata.category(char)[0] in {"L", "N", "M"}
+        or char.isspace() or char == "-" else " "
+        for char in value
+    )
+    return re.sub(r"\s+", " ", value).strip(" .-")
+
+
 def _safe_filename(name: str, max_length: int | None = 180) -> str:
     """Elimina caracteres no válidos y acorta el nombre si hace falta.
 
     El sufijo hash mantiene estabilidad entre ejecuciones y reduce colisiones
     cuando varios títulos largos se recortan al mismo prefijo.
     """
-    cleaned = re.sub(r'[<>:"/\\|?*]', "", name)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    cleaned = _clean_display_text(name)
 
     if not cleaned or max_length is None or len(cleaned) <= max_length:
         return cleaned
@@ -500,19 +515,19 @@ def _safe_filename(name: str, max_length: int | None = 180) -> str:
     digest = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:8]
 
     if ext:
-        # Reservar espacio para "~" + hash + extensión.
+        # Reservar espacio para guion, hash y extensión.
         budget = max_length - len(ext) - 9
         if budget < 1:
             return f"{digest}{ext}"[:max_length]
         trimmed = stem[:budget].rstrip(" ._-")
-        return f"{trimmed}~{digest}{ext}"
+        return f"{trimmed}-{digest}{ext}"
 
     budget = max_length - 9
     if budget < 1:
         return digest[:max_length]
 
     trimmed = cleaned[:budget].rstrip(" ._-")
-    return f"{trimmed}~{digest}"
+    return f"{trimmed}-{digest}"
 
 
 def _safe_track_path(
@@ -524,7 +539,7 @@ def _safe_track_path(
 ) -> Path:
     """Construye una ruta `Artista - Título.mp3` preservando ambos campos."""
     if counter is not None:
-        title = f"{title} ({counter})"
+        title = f"{title} - {counter}"
 
     ext = ".mp3"
     sep = " - "
@@ -561,12 +576,14 @@ def _safe_track_path(
 def _write_id3_tags(mp3_path: Path, info: dict, playlist_index: int | None = None) -> None:
     """Escribe tags ID3 correctos en el MP3 usando mutagen."""
     artist, title = _parse_artist_title(info)
+    artist, title = _clean_display_text(artist), _clean_display_text(title)
     album = (
         info.get("album")
         or info.get("playlist_title")
         or info.get("uploader")
         or artist
     )
+    album = _clean_display_text(album)
     year = (info.get("upload_date") or "")[:4]
 
     try:

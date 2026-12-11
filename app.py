@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import tempfile
+import json
 from pathlib import Path
 
 import requests
@@ -43,6 +44,7 @@ from settings_store import (
 from yt_mp3 import (
     MAX_SAFE_PATH_LENGTH,
     _cleanup_temp_source_files,
+    _canonical_playlist_url,
     _determine_dest_dir,
     _extract_flat,
     _incremental_setup,
@@ -65,8 +67,10 @@ from audio_library import (
     apply_normalization_batch,
     clean_component,
     normalized_destination,
+    normalize_youtube_ids,
     read_artist_title,
 )
+from song_catalog import compare_library, parse_song_list
 
 # Spotify resolver (sin credenciales — usa embed público)
 from spotify_resolver import (
@@ -94,6 +98,7 @@ DIAGNOSTICS_SAMPLE_VIDEO = DIAGNOSTICS_DIR / "sample-video.mp4"
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = "yt-mp3-secret"
+app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
 
 
@@ -272,6 +277,23 @@ def _music_root() -> Path:
     return DEFAULT_MUSIC_DIR.expanduser().resolve()
 
 
+def _mark_catalog_download(catalog_dir: Path, artist: str, title: str, audio_path: Path) -> None:
+    """Persist a successful selection in the catalog report."""
+    report_path = catalog_dir / "catalogo.json"
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        for track in report.get("tracks", []):
+            if track.get("artist") == artist and track.get("title") == title:
+                track["status"] = "descargada"
+                track["local_path"] = str(audio_path.resolve().relative_to(DOWNLOADS_DIR.resolve()))
+                break
+        temp_path = report_path.with_suffix(".json.tmp")
+        temp_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp_path.replace(report_path)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
 @app.route("/library/scan")
 def scan_music_library():
     """Return a page of audio files for preview without changing anything."""
@@ -335,6 +357,176 @@ def apply_music_library_changes():
         except ValueError:
             pass
     return jsonify(result)
+
+
+@app.route("/library/normalize-youtube-ids", methods=["POST"])
+def normalize_music_youtube_ids():
+    """Clean unwanted punctuation and YouTube IDs from names and metadata in MUSICA."""
+    root = _music_root()
+    if not root.is_dir():
+        return jsonify({"error": f"No existe la carpeta de música: {root}"}), 404
+    result = normalize_youtube_ids(root)
+    for item in result["updated"]:
+        item["old"] = str(Path(item["old"]).relative_to(root))
+        item["new"] = str(Path(item["new"]).relative_to(root))
+    for item in result["errors"]:
+        item["file"] = str(Path(item["file"]).relative_to(root))
+    return jsonify(result)
+
+
+@app.route("/catalog/analyze", methods=["POST"])
+def analyze_song_catalog():
+    """Compare an uploaded text/CSV/Python song list with the local library."""
+    upload = request.files.get("file")
+    if upload is None or not upload.filename:
+        return jsonify({"error": "Selecciona un archivo .txt, .csv o .py"}), 400
+    suffix = Path(upload.filename).suffix.casefold()
+    if suffix not in {".txt", ".csv", ".py"}:
+        return jsonify({"error": "Formato no admitido. Usa .txt, .csv o .py"}), 400
+    payload = upload.stream.read(4 * 1024 * 1024 + 1)
+    try:
+        tracks, warnings = parse_song_list(upload.filename, payload)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    library_root = _music_root()
+    if not library_root.is_dir():
+        return jsonify({"error": f"No existe la biblioteca musical: {library_root}"}), 404
+    items = compare_library(tracks, [library_root, DOWNLOADS_DIR])
+
+    from datetime import datetime
+    list_root = DOWNLOADS_DIR / "Listas"
+    list_root.mkdir(parents=True, exist_ok=True)
+    label = clean_component(Path(upload.filename).stem)[:72] or "Lista de canciones"
+    folder = label
+    number = 2
+    while (list_root / folder).exists():
+        folder = f"{label} ({number})"
+        number += 1
+    catalog_dir = list_root / folder
+    catalog_dir.mkdir()
+    lines = [f"{item['artist']} - {item['title']}" for item in items]
+    (catalog_dir / "lista.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    report = {
+        "source_file": Path(upload.filename).name,
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "library_root": str(library_root),
+        "tracks": items,
+    }
+    (catalog_dir / "catalogo.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return jsonify({
+        "catalog_folder": folder,
+        "catalog_path": str(catalog_dir),
+        "total": len(items),
+        "found": sum(item["status"] == "encontrada" for item in items),
+        "missing": sum(item["status"] == "faltante" for item in items),
+        "warnings": warnings,
+        "tracks": items,
+    })
+
+
+@app.route("/catalog/search", methods=["POST"])
+def search_catalog_song():
+    """Find candidate YouTube videos for one missing catalog entry."""
+    data = request.get_json(silent=True) or {}
+    artist = re.sub(r"\s+", " ", str(data.get("artist") or "")).strip()[:120]
+    title = re.sub(r"\s+", " ", str(data.get("title") or "")).strip()[:160]
+    if not artist or not title:
+        return jsonify({"error": "Artista y canción son obligatorios"}), 400
+    js_runtimes, _warning = resolve_youtube_js_runtime()
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "noplaylist": True}
+    opts.update(_youtube_ydl_tuning(js_runtimes))
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            result = ydl.extract_info(f"ytsearch5:{artist} - {title}", download=False) or {}
+    except Exception as exc:
+        return jsonify({"error": f"Falló la búsqueda en YouTube: {exc}"}), 502
+    entries = [entry for entry in (result.get("entries") or []) if entry and entry.get("id")]
+    candidates = []
+    for entry in entries[:5]:
+        video_id = str(entry["id"])
+        candidates.append({
+            "id": video_id,
+            "title": str(entry.get("title") or "Sin título"),
+            "channel": str(entry.get("channel") or entry.get("uploader") or "Canal desconocido"),
+            "duration": entry.get("duration"),
+            "url": f"https://www.youtube.com/watch?v={video_id}",
+        })
+    return jsonify({"artist": artist, "title": title, "candidates": candidates})
+
+
+@app.route("/catalog/copy", methods=["POST"])
+def copy_catalog_tracks():
+    """Copy selected local catalog tracks into a user-named output folder."""
+    data = request.get_json(silent=True) or {}
+    catalog_folder = str(data.get("catalog_folder") or "").strip()
+    folder_name = clean_component(str(data.get("folder_name") or ""))[:100]
+    track_ids = data.get("track_ids")
+    if not catalog_folder or catalog_folder in {".", ".."} or "/" in catalog_folder or "\\" in catalog_folder:
+        return jsonify({"error": "Lista no válida"}), 400
+    if not folder_name:
+        return jsonify({"error": "Escribe un nombre para la carpeta"}), 400
+    if not isinstance(track_ids, list) or not track_ids:
+        return jsonify({"error": "Selecciona al menos una canción"}), 400
+
+    list_root = (DOWNLOADS_DIR / "Listas").resolve()
+    catalog_dir = (list_root / catalog_folder).resolve()
+    try:
+        catalog_dir.relative_to(list_root)
+    except ValueError:
+        return jsonify({"error": "Lista no válida"}), 400
+    report_path = catalog_dir / "catalogo.json"
+    if not catalog_dir.is_dir() or not report_path.is_file():
+        return jsonify({"error": "No encontré el informe de esa lista"}), 404
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return jsonify({"error": "No se pudo leer el informe de la lista"}), 500
+
+    wanted = {str(item) for item in track_ids}
+    available_roots = [_music_root(), DOWNLOADS_DIR.resolve()]
+    selected = [track for track in report.get("tracks", []) if str(track.get("id")) in wanted]
+    if len(selected) != len(wanted):
+        return jsonify({"error": "La selección contiene canciones no válidas"}), 400
+    target_dir = DOWNLOADS_DIR / folder_name
+    target_dir.mkdir(parents=True, exist_ok=True)
+    copied, missing, errors = [], [], []
+    for track in selected:
+        raw_path = Path(str(track.get("local_path") or ""))
+        source = raw_path if raw_path.is_absolute() else DOWNLOADS_DIR / raw_path
+        try:
+            source = source.resolve(strict=True)
+            if not source.is_file() or source.suffix.casefold() not in SUPPORTED_AUDIO:
+                raise ValueError("No es un archivo de audio válido")
+            if not any(source.is_relative_to(root.resolve()) for root in available_roots):
+                raise ValueError("El archivo está fuera de las bibliotecas permitidas")
+        except (OSError, ValueError):
+            missing.append(f"{track.get('artist')} - {track.get('title')}")
+            continue
+
+        base = clean_component(f"{track.get('artist', '')} - {track.get('title', '')}") or source.stem
+        destination = target_dir / f"{base}{source.suffix.lower()}"
+        counter = 2
+        while destination.exists():
+            if destination.is_file() and destination.stat().st_size == source.stat().st_size:
+                break
+            destination = target_dir / f"{base} ({counter}){source.suffix.lower()}"
+            counter += 1
+        if destination.exists():
+            continue
+        try:
+            import shutil
+            shutil.copy2(source, destination)
+            copied.append(destination.name)
+        except OSError as exc:
+            errors.append(f"{source.name}: {exc}")
+
+    return jsonify({
+        "folder": str(target_dir), "copied": copied, "count": len(copied),
+        "missing": missing, "errors": errors,
+    })
 
 
 @app.route("/health")
@@ -552,12 +744,15 @@ def download_file(filepath):
 @socketio.on("start_download")
 def handle_download(data: dict):
     url = (data.get("url") or "").strip()
+    catalog_folder = str(data.get("catalog_folder") or "").strip()
     quality = data.get("quality", "192")
     save_last_quality(quality)
     limit = int(data.get("limit") or 0) or None
-    save_last_limit(limit)
+    if not catalog_folder:
+        save_last_limit(limit)
     playlist_folder = bool(data.get("playlist_folder", True))
-    save_last_playlist_folder(playlist_folder)
+    if not catalog_folder:
+        save_last_playlist_folder(playlist_folder)
     full_playlist = bool(data.get("full_playlist", True))
     max_path_length = int(data.get("max_path_length") or 0) or get_max_path_length(load_settings())
     last_source = str(data.get("last_source") or "").strip().lower()
@@ -567,6 +762,29 @@ def handle_download(data: dict):
     if not url:
         emit("error", {"msg": "URL vacía."})
         return
+
+    catalog_output = None
+    catalog_track = None
+    if catalog_folder:
+        safe_folder = catalog_folder
+        catalog_root = (DOWNLOADS_DIR / "Listas").resolve()
+        catalog_output = (catalog_root / safe_folder).resolve()
+        try:
+            catalog_output.relative_to(catalog_root)
+        except ValueError:
+            emit("error", {"msg": "Carpeta de catálogo inválida."})
+            return
+        if (not safe_folder or safe_folder in {".", ".."}
+                or "/" in safe_folder or "\\" in safe_folder
+                or len(safe_folder) > 120 or not catalog_output.is_dir()):
+            emit("error", {"msg": "La carpeta del catálogo ya no existe. Vuelve a subir la lista."})
+            return
+        artist = " ".join(str(data.get("catalog_artist") or "").split())[:120]
+        title = " ".join(str(data.get("catalog_title") or "").split())[:160]
+        if not artist or not title:
+            emit("error", {"msg": "Artista y canción del catálogo son obligatorios."})
+            return
+        catalog_track = {"artist": artist, "title": title}
 
     if not _download_lock.acquire(blocking=False):
         emit("error", {"msg": "Ya hay una descarga en progreso. Espera a que termine."})
@@ -579,7 +797,10 @@ def handle_download(data: dict):
         if is_spotify_url(url):
             stopped = _run_spotify_download(url, quality, limit, playlist_folder, max_path_length)
         else:
-            stopped = _run_download(url, quality, limit, playlist_folder, full_playlist, max_path_length)
+            stopped = _run_download(
+                url, quality, limit, playlist_folder, full_playlist, max_path_length,
+                output_dir=catalog_output, metadata_override=catalog_track,
+            )
     except Exception as exc:  # pragma: no cover - error inesperado en runtime
         emit("error", {"msg": f"Error inesperado: {exc}"})
     finally:
@@ -645,7 +866,14 @@ def _run_download(
     playlist_folder: bool,
     full_playlist: bool,
     max_path_length: int = MAX_SAFE_PATH_LENGTH,
+    output_dir: Path | None = None,
+    metadata_override: dict | None = None,
 ):
+    download_root = output_dir or DOWNLOADS_DIR
+    download_root.mkdir(parents=True, exist_ok=True)
+    if full_playlist:
+        url = _canonical_playlist_url(url)
+
     if _stop_event.is_set():
         _emit("log", {"msg": "⏹ Descarga detenida por el usuario"})
         return True
@@ -696,7 +924,7 @@ def _run_download(
             _emit("log", {"msg": "🔢 Modo índice: solo se descargará el video del enlace"})
 
     # Determinar carpeta destino y preparar descarga incremental
-    dest_dir = _determine_dest_dir(DOWNLOADS_DIR, is_playlist, playlist_folder, flat_info)
+    dest_dir = _determine_dest_dir(download_root, is_playlist, playlist_folder, flat_info)
 
     archive_path = None
     manifest: dict[str, str] = {}
@@ -706,7 +934,7 @@ def _run_download(
         manifest, already_have, archive_path = _incremental_setup(
             dest_dir,
             flat_entries,
-            output_dir=DOWNLOADS_DIR,
+            output_dir=download_root,
             log_fn=lambda m: _emit("log", {"msg": m}),
         )
         to_download = effective - len(already_have)
@@ -750,7 +978,7 @@ def _run_download(
         elif d["status"] == "finished":
             _emit("log", {"msg": "  ✅ Convirtiendo a MP3…"})
 
-    outtmpl = str(DOWNLOADS_DIR / "%(id)s.%(ext)s")
+    outtmpl = str(download_root / "%(id)s.%(ext)s")
     opts: dict = {
         "format": "bestaudio/best",
         "outtmpl": outtmpl,
@@ -809,11 +1037,14 @@ def _run_download(
             return True
 
         video_id = entry.get("id", "")
-        tmp_mp3 = DOWNLOADS_DIR / f"{video_id}.mp3"
+        tmp_mp3 = download_root / f"{video_id}.mp3"
         if not tmp_mp3.exists():
             continue
 
         artist, title = _parse_artist_title(entry)
+        if metadata_override and not is_playlist:
+            artist = metadata_override["artist"]
+            title = metadata_override["title"]
         try:
             new_path = _safe_track_path(dest_dir, artist, title)
         except ValueError as exc:
@@ -830,14 +1061,27 @@ def _run_download(
             counter += 1
         else:
             tmp_mp3.rename(new_path)
-            _write_id3_tags(new_path, entry, idx if is_playlist else None)
-            _cleanup_temp_source_files(DOWNLOADS_DIR, video_id)
+            tag_info = entry
+            if metadata_override and not is_playlist:
+                tag_info = {**entry, "artist": artist, "track": title}
+            _write_id3_tags(new_path, tag_info, idx if is_playlist else None)
+            if metadata_override and not is_playlist:
+                from mutagen.id3 import ID3, ID3NoHeaderError, TIT2, TPE1
+                try:
+                    catalog_tags = ID3(str(new_path))
+                except ID3NoHeaderError:
+                    catalog_tags = ID3()
+                catalog_tags["TPE1"] = TPE1(encoding=3, text=artist)
+                catalog_tags["TIT2"] = TIT2(encoding=3, text=title)
+                catalog_tags.save(str(new_path))
+                _mark_catalog_download(download_root, artist, title, new_path)
+            _cleanup_temp_source_files(download_root, video_id)
 
             # Registrar en manifiesto
             manifest[video_id] = str(new_path.relative_to(dest_dir))
             _save_manifest(dest_dir, manifest)
 
-            rel_path = str(new_path.relative_to(DOWNLOADS_DIR))
+            rel_path = str(new_path.resolve().relative_to(DOWNLOADS_DIR.resolve()))
             _emit("track_done", {
                 "index": idx,
                 "total": to_download,
@@ -850,7 +1094,7 @@ def _run_download(
 
     # Safety net: renombrar archivos huérfanos con nombre de video ID
     orphans, manifest = _rename_id_files(
-        DOWNLOADS_DIR, dest_dir, manifest, is_playlist,
+        download_root, dest_dir, manifest, is_playlist,
         log_fn=lambda m: _emit("log", {"msg": m}),
         flat_entries=flat_entries,
     )

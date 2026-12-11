@@ -227,6 +227,14 @@
     .library-row small { grid-column:1/-1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted); }
     .library-nav { display:flex; gap:10px; align-items:center; justify-content:space-between; margin-top:12px; color:var(--muted); }
     .library-nav button { width:auto; margin:0; padding:9px 14px; }
+    .catalog-track { border:1px solid var(--border); border-radius:8px; padding:12px; margin:8px 0; }
+    .catalog-track-head { display:flex; gap:10px; justify-content:space-between; align-items:center; }
+    .catalog-track small { display:block; color:var(--muted); margin-top:4px; overflow-wrap:anywhere; }
+    .catalog-status { color:var(--green); font-size:.82rem; font-weight:600; }
+    .catalog-status.missing { color:#ffb74d; }
+    .catalog-candidates { margin-top:10px; display:grid; gap:8px; }
+    .catalog-candidate { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:9px; background:var(--surface); border-radius:7px; }
+    .catalog-candidate button, #catalog-upload { width:auto; margin:0; padding:8px 12px; }
 
     .delete-btn {
       width: 32px;
@@ -377,6 +385,30 @@
   ⏹ Detener ahora
 </button>
 
+<section class="card" id="catalog-section">
+  <h2 style="font-size:1.1rem;margin-bottom:8px">🎵 Completar lista de canciones</h2>
+  <p style="color:var(--muted);font-size:.88rem;line-height:1.5;margin-bottom:12px">
+    Pega una canción por línea como <code>Artista o grupo - Nombre de la canción</code>, o carga un archivo TXT, CSV o el script Python que contiene <code>TRACKS</code>. Compararé la lista con tu biblioteca en MUSICA y las descargas existentes. Para cada faltante podrás revisar resultados de YouTube y elegir cuál descargar.
+  </p>
+  <textarea id="catalog-text" rows="6" placeholder="Soda Stereo - De Música Ligera&#10;The Beatles - Let It Be&#10;Artista o grupo - Nombre de la canción" style="width:100%;resize:vertical;margin-bottom:10px"></textarea>
+  <div class="row">
+    <input id="catalog-file" type="file" accept=".txt,.csv,.py,text/plain,text/csv,text/x-python" />
+  </div>
+  <button class="btn-secondary" id="catalog-upload" onclick="analyzeCatalog()" style="margin-top:8px">🔎 Revisar lista</button>
+  <p id="catalog-summary" style="color:var(--muted);margin:10px 0"></p>
+  <div id="catalog-warnings"></div>
+  <div id="catalog-copy-controls" style="display:none;margin:14px 0;padding:12px;border:1px solid var(--border);border-radius:8px">
+    <strong>📁 Copiar canciones seleccionadas</strong>
+    <p style="color:var(--muted);font-size:.85rem;margin:5px 0 10px">Marca las canciones que quieres incluir. Se copiarán; los originales permanecerán en su ubicación.</p>
+    <div class="row">
+      <input id="catalog-copy-folder" type="text" maxlength="100" placeholder="Nombre de la carpeta, por ejemplo TOP-INGLES" />
+      <button class="btn-secondary" id="catalog-copy-button" onclick="copySelectedCatalogTracks()">📁 Crear carpeta y copiar</button>
+    </div>
+    <p id="catalog-copy-status" style="color:var(--muted);margin:8px 0 0"></p>
+  </div>
+  <div id="catalog-results"></div>
+</section>
+
 <!-- Progress -->
 <div class="card" id="progress-section">
   <div class="prog-header">
@@ -423,6 +455,7 @@
     <button class="clear-btn" id="library-next" onclick="loadLibraryPage(1)" disabled>Siguiente →</button>
   </div>
   <button class="btn-secondary" id="library-scan" onclick="scanLibrary()">🔎 Revisar archivos de MUSICA</button>
+  <button class="btn-secondary" id="library-clean-ids" onclick="normalizeYoutubeIds()">🧹 Limpiar nombres y códigos de YouTube</button>
   <button class="btn" id="library-apply" onclick="applyLibraryChanges()" style="display:none">💾 Guardar nombres y metadatos de esta página</button>
 </section>
 
@@ -436,6 +469,9 @@
   let libraryOffset = 0;
   let libraryTotal = 0;
   const libraryPageSize = 100;
+  let currentCatalogFolder = '';
+  const catalogDownloadQueue = [];
+  let activeCatalogDownload = null;
 
   const SOURCE_CONFIG = {
     youtube: {
@@ -756,6 +792,17 @@
     const overallDone = Math.round(d.index / d.total * 100);
     setProgress(overallDone, `${d.index}/${d.total} completadas`);
     loadFiles();
+    if (activeCatalogDownload && d.artist === activeCatalogDownload.track.artist && d.title === activeCatalogDownload.track.title) {
+      activeCatalogDownload.completed = true;
+      const row = [...document.querySelectorAll('#catalog-results .catalog-track')]
+        .find(item => item.dataset.artist === d.artist && item.dataset.title === d.title);
+      if (row) {
+        const status = row.querySelector('.catalog-status');
+        if (status) { status.textContent = 'DESCARGADA'; status.classList.remove('missing'); }
+        const select = row.querySelector('.catalog-select');
+        if (select) select.disabled = false;
+      }
+    }
   });
 
   socket.on('done', d => {
@@ -764,11 +811,13 @@
       setProgress(0, 'Descarga detenida');
       setDownloading(false);
       loadFiles();
+      finishCatalogQueueItem(true);
       return;
     }
     setProgress(100, '¡Descarga completa!');
     setDownloading(false);
     loadFiles();
+    finishCatalogQueueItem(Boolean(d && d.stopped));
   });
 
   // UI helpers
@@ -993,6 +1042,176 @@
     } catch (err) {
       addLog('❌ ' + err.message, 'err');
     } finally { button.disabled = false; }
+  }
+
+  async function normalizeYoutubeIds() {
+    if (!confirm('Se normalizarán nombres y etiquetas de MUSICA dejando letras, números, espacios y guiones, y quitando códigos de YouTube. Las versiones diferentes conservarán un identificador. ¿Continuar?')) return;
+    const button = document.getElementById('library-clean-ids');
+    button.disabled = true;
+    try {
+      const res = await fetch(apiUrl('/library/normalize-youtube-ids'), {method: 'POST'});
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'No se pudo normalizar la biblioteca');
+      const errors = data.errors || [];
+      addLog(`✅ Limpieza YouTube: ${data.updated.length} archivos revisados, ${data.renamed} renombrados, ${data.duplicates_removed} duplicados idénticos eliminados${errors.length ? `, ${errors.length} con error` : ''}`, errors.length ? 'err' : 'ok');
+      await loadLibraryPage(0);
+    } catch (err) {
+      addLog('❌ ' + err.message, 'err');
+    } finally { button.disabled = false; }
+  }
+
+  async function analyzeCatalog() {
+    const input = document.getElementById('catalog-file');
+    const selectedFile = input.files && input.files[0];
+    const pastedText = document.getElementById('catalog-text').value.trim();
+    const file = pastedText
+      ? new File([pastedText], 'lista-pegada.txt', {type:'text/plain'})
+      : selectedFile;
+    if (!file) { alert('Pega canciones en el cuadro o selecciona un archivo (.txt, .csv o .py)'); return; }
+    const button = document.getElementById('catalog-upload');
+    const results = document.getElementById('catalog-results');
+    const summary = document.getElementById('catalog-summary');
+    button.disabled = true;
+    results.textContent = 'Leyendo la lista y comparando con MUSICA…';
+    summary.textContent = '';
+    document.getElementById('catalog-warnings').textContent = '';
+    try {
+      const body = new FormData(); body.append('file', file);
+      const res = await fetch(apiUrl('/catalog/analyze'), {method:'POST', body});
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'No se pudo revisar la lista');
+      currentCatalogFolder = data.catalog_folder;
+      document.getElementById('catalog-copy-controls').style.display = 'block';
+      summary.textContent = `${data.total} canciones: ${data.found} encontradas y ${data.missing} faltantes. Carpeta creada: ${data.catalog_path}`;
+      const warningNode = document.getElementById('catalog-warnings');
+      if (data.warnings && data.warnings.length) {
+        warningNode.textContent = `Filas omitidas: ${data.warnings.join(' · ')}`;
+        warningNode.style.cssText = 'color:#ffb74d;margin:8px 0;font-size:.85rem';
+      }
+      results.innerHTML = '';
+      (data.tracks || []).forEach(track => {
+        const row = document.createElement('div'); row.className = 'catalog-track'; row.dataset.id = track.id;
+        row.dataset.artist = track.artist; row.dataset.title = track.title;
+        const head = document.createElement('div'); head.className = 'catalog-track-head';
+        const name = document.createElement('strong'); name.textContent = `${track.artist} - ${track.title}`;
+        const status = document.createElement('span');
+        status.className = `catalog-status${track.status === 'faltante' ? ' missing' : ''}`;
+        status.textContent = track.status === 'encontrada' ? 'ENCONTRADA' : 'FALTANTE';
+        head.append(name, status); row.append(head);
+        const selectLabel = document.createElement('label');
+        selectLabel.style.cssText = 'display:flex;align-items:center;gap:8px;margin-top:9px';
+        const select = document.createElement('input'); select.type = 'checkbox';
+        select.className = 'catalog-select'; select.value = track.id; select.disabled = !track.local_path;
+        const selectText = document.createElement('span');
+        selectText.textContent = track.local_path ? 'Incluir en la carpeta' : 'Disponible para copiar después de descargar';
+        selectLabel.append(select, selectText); row.append(selectLabel);
+        if (track.local_path) { const path = document.createElement('small'); path.textContent = track.local_path; row.append(path); }
+        if (track.status === 'faltante') {
+          const search = document.createElement('button'); search.className = 'btn-secondary';
+          search.textContent = '🔎 Buscar en YouTube'; search.style.cssText = 'width:auto;margin:10px 0 0;padding:8px 12px';
+          search.addEventListener('click', () => searchCatalogTrack(track, row, search));
+          row.append(search);
+          const candidates = document.createElement('div'); candidates.className = 'catalog-candidates'; row.append(candidates);
+        }
+        results.append(row);
+      });
+    } catch (err) {
+      results.textContent = err.message;
+      results.style.color = '#ff6f61';
+    } finally { button.disabled = false; }
+  }
+
+  async function copySelectedCatalogTracks() {
+    const folderName = document.getElementById('catalog-copy-folder').value.trim();
+    const selected = [...document.querySelectorAll('#catalog-results .catalog-select:checked')].map(item => item.value);
+    const button = document.getElementById('catalog-copy-button');
+    const status = document.getElementById('catalog-copy-status');
+    if (!folderName) { status.textContent = 'Escribe el nombre que tendrá la carpeta.'; return; }
+    if (!selected.length) { status.textContent = 'Marca al menos una canción disponible.'; return; }
+    button.disabled = true; status.textContent = `Copiando ${selected.length} canción(es)…`;
+    try {
+      const res = await fetch(apiUrl('/catalog/copy'), {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({catalog_folder:currentCatalogFolder,folder_name:folderName,track_ids:selected}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'No se pudieron copiar las canciones');
+      status.textContent = `${data.count} canción(es) copiadas en ${data.folder}${data.missing.length ? ` · ${data.missing.length} no estaban disponibles` : ''}${data.errors.length ? ` · ${data.errors.length} con error` : ''}`;
+      addLog(`📁 Copiadas ${data.count} canciones a ${data.folder}`, 'ok');
+    } catch (err) {
+      status.textContent = err.message; status.style.color = '#ff6f61';
+    } finally { button.disabled = false; }
+  }
+
+  async function searchCatalogTrack(track, row, button) {
+    const container = row.querySelector('.catalog-candidates');
+    button.disabled = true; button.textContent = 'Buscando…'; container.textContent = '';
+    try {
+      const res = await fetch(apiUrl('/catalog/search'), {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({artist:track.artist,title:track.title}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Búsqueda fallida');
+      if (!data.candidates.length) { container.textContent = 'No encontré resultados.'; return; }
+      data.candidates.forEach(candidate => {
+        const item = document.createElement('div'); item.className = 'catalog-candidate';
+        const desc = document.createElement('div');
+        const title = document.createElement('strong'); title.textContent = candidate.title;
+        const channel = document.createElement('small');
+        const mins = candidate.duration ? ` · ${Math.floor(candidate.duration / 60)}:${String(candidate.duration % 60).padStart(2,'0')}` : '';
+        channel.textContent = `${candidate.channel}${mins}`;
+        desc.append(title, channel);
+        const download = document.createElement('button'); download.className = 'btn-secondary';
+        download.textContent = '⬇ Descargar';
+        download.addEventListener('click', () => queueCatalogCandidate(candidate.url, track, download));
+        item.append(desc, download); container.append(item);
+      });
+    } catch (err) {
+      container.textContent = err.message; container.style.color = '#ff6f61';
+    } finally { button.disabled = false; button.textContent = '🔄 Buscar otra vez'; }
+  }
+
+  function queueCatalogCandidate(url, track, button) {
+    if (!currentCatalogFolder) { alert('Vuelve a revisar la lista para crear su carpeta.'); return; }
+    catalogDownloadQueue.push({url, track, folder:currentCatalogFolder, button, completed:false});
+    button.disabled = true;
+    button.textContent = `⏳ En cola (${catalogDownloadQueue.length})`;
+    addLog(`📥 En cola: ${track.artist} - ${track.title}`, 'ok');
+    if (!document.getElementById('dlBtn').disabled && !activeCatalogDownload) startNextCatalogDownload();
+  }
+
+  function startNextCatalogDownload() {
+    if (activeCatalogDownload || !catalogDownloadQueue.length) return;
+    const item = catalogDownloadQueue.shift();
+    activeCatalogDownload = item;
+    item.button.textContent = '⏳ Descargando…';
+    setSource('youtube', {clearUrl:false});
+    document.getElementById('url').value = item.url;
+    const quality = document.getElementById('quality').value;
+    setDownloading(true);
+    document.getElementById('progress-section').style.display = 'block';
+    setProgress(0, `Descargando ${item.track.artist} - ${item.track.title}…`);
+    socket.emit('start_download', {
+      url:item.url, quality, limit:1,
+      max_path_length:parseInt(document.getElementById('maxPathLength').value,10) || 240,
+      playlist_folder:false, full_playlist:false,
+      catalog_folder:item.folder,
+      catalog_artist:item.track.artist, catalog_title:item.track.title,
+    });
+  }
+
+  function finishCatalogQueueItem(stopped) {
+    if (activeCatalogDownload) {
+      activeCatalogDownload.button.textContent = activeCatalogDownload.completed
+        ? '✅ Descargada'
+        : (stopped ? '⏸ Detenida' : '⚠ No se completó');
+      activeCatalogDownload = null;
+    }
+    if (catalogDownloadQueue.length) {
+      addLog(`📥 Siguiente canción de la cola (${catalogDownloadQueue.length} restante(s))`);
+      startNextCatalogDownload();
+    }
   }
 
   // Load files on start

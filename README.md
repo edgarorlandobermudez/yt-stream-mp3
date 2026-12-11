@@ -80,7 +80,10 @@ El endpoint `GET /health` se usa para el estado de la tarjeta en el portal.
 	- **✕ Eliminar archivo individual**
 - Botón **🗑 Eliminar archivos descargados** para limpiar todo
 - Módulo **Normalizar biblioteca musical** para revisar archivos en `/home/ebermudez/MUSICA`, corregir artista y canción, y guardar ambos campos en las etiquetas del audio y el nombre `Artista - Canción.extensión`. Muestra 100 archivos por página y permite revisar antes de aplicar.
+- Módulo **Completar lista de canciones**: carga `.txt`, `.csv` o scripts `.py` con una asignación literal `TRACKS`; compara artista y canción con las etiquetas y nombres de los archivos de la biblioteca, marca cuáles faltan, busca candidatos en YouTube y descarga la opción elegida. La lista, el informe y las canciones seleccionadas quedan en `descargas/Listas/<nombre-de-lista>/`.
 - Si varias pistas terminan con el mismo nombre, compara tamaño y contenido: elimina solo copias idénticas y mantiene las versiones distintas con sufijos cortos como `(2)`.
+
+Para listas de texto, usa una canción por línea en el formato `Artista - Canción`. En CSV, se admite una columna para artista y otra para canción, o una columna con ese mismo formato. Los scripts Python se leen sin ejecutarse y deben tener `TRACKS` como texto o lista literal.
 
 ---
 

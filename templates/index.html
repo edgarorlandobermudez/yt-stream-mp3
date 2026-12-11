@@ -223,6 +223,11 @@
       flex-shrink: 0;
     }
 
+    .library-row { display:grid; grid-template-columns:minmax(150px,1.2fr) minmax(120px,.8fr) minmax(150px,1fr); gap:8px; margin:10px 0; }
+    .library-row small { grid-column:1/-1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted); }
+    .library-nav { display:flex; gap:10px; align-items:center; justify-content:space-between; margin-top:12px; color:var(--muted); }
+    .library-nav button { width:auto; margin:0; padding:9px 14px; }
+
     .delete-btn {
       width: 32px;
       height: 32px;
@@ -274,6 +279,8 @@
       header h1 { font-size: 1.5rem; }
       .card { padding: 18px; }
       .row { flex-direction: column; gap: 10px; }
+      .library-row { grid-template-columns:1fr 1fr; }
+      .library-row small { white-space:normal; overflow-wrap:anywhere; }
     }
 
     @keyframes spin { to { transform: rotate(360deg); } }
@@ -406,6 +413,19 @@
   <div id="files-list"><div class="empty">Aún no hay archivos</div></div>
 </div>
 
+<section class="card" id="library-section">
+  <h2 style="font-size:1.1rem;margin-bottom:8px">🎼 Normalizar biblioteca musical</h2>
+  <p id="library-help" style="color:var(--muted);font-size:.88rem;line-height:1.5">Revisa artista y canción antes de guardar. Se actualizarán las etiquetas y el nombre. Si dos archivos son idénticos (mismo tamaño y contenido), se conservará uno; las versiones distintas recibirán un identificador como (2).</p>
+  <div id="library-rows" style="margin-top:12px"></div>
+  <div class="library-nav">
+    <button class="clear-btn" id="library-prev" onclick="loadLibraryPage(-1)" disabled>← Anterior</button>
+    <span id="library-page">Pulsa para explorar la carpeta MUSICA</span>
+    <button class="clear-btn" id="library-next" onclick="loadLibraryPage(1)" disabled>Siguiente →</button>
+  </div>
+  <button class="btn-secondary" id="library-scan" onclick="scanLibrary()">🔎 Revisar archivos de MUSICA</button>
+  <button class="btn" id="library-apply" onclick="applyLibraryChanges()" style="display:none">💾 Guardar nombres y metadatos de esta página</button>
+</section>
+
 <script>
   const APP_BASE_PATH = {{ platform_base_path|tojson }};
   const apiUrl = (path) => `${APP_BASE_PATH}${path}`;
@@ -413,6 +433,9 @@
   let folderEnabled = true;
   let fullPlaylistEnabled = true;
   let currentSource = 'youtube';  // 'youtube' | 'spotify'
+  let libraryOffset = 0;
+  let libraryTotal = 0;
+  const libraryPageSize = 100;
 
   const SOURCE_CONFIG = {
     youtube: {
@@ -907,6 +930,69 @@
     } catch (_) {
       addLog('❌ No se pudo abrir la carpeta de descargas', 'err');
     }
+  }
+
+  async function scanLibrary() {
+    libraryOffset = 0;
+    await loadLibraryPage(0);
+  }
+
+  async function loadLibraryPage(direction) {
+    libraryOffset = Math.max(0, libraryOffset + direction * libraryPageSize);
+    const rows = document.getElementById('library-rows');
+    rows.innerHTML = '<p style="color:var(--muted)">Leyendo etiquetas de audio…</p>';
+    try {
+      const res = await fetch(apiUrl(`/library/scan?offset=${libraryOffset}&limit=${libraryPageSize}`));
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'No se pudo leer la biblioteca');
+      libraryTotal = data.total;
+      rows.innerHTML = '';
+      data.items.forEach(file => {
+        const row = document.createElement('div');
+        row.className = 'library-row';
+        row.dataset.path = file.path;
+        const artist = document.createElement('input'); artist.type = 'text'; artist.value = file.artist; artist.placeholder = 'Artista / grupo'; artist.dataset.field = 'artist';
+        const title = document.createElement('input'); title.type = 'text'; title.value = file.title; title.placeholder = 'Nombre de la canción'; title.dataset.field = 'title';
+        const ext = document.createElement('div'); ext.textContent = file.name.slice(file.name.lastIndexOf('.')); ext.style.cssText = 'align-self:center;color:var(--muted);font-size:.85rem';
+        const original = document.createElement('small'); original.textContent = file.path;
+        row.append(artist, title, ext, original);
+        rows.appendChild(row);
+      });
+      document.getElementById('library-help').textContent = `Carpeta: ${data.root}. Corrige los campos si hace falta; se revisan ${data.items.length} archivos por página.`;
+      const start = data.total ? data.offset + 1 : 0;
+      const end = Math.min(data.total, data.offset + data.items.length);
+      document.getElementById('library-page').textContent = `${start}–${end} de ${data.total}`;
+      document.getElementById('library-prev').disabled = data.offset === 0;
+      document.getElementById('library-next').disabled = end >= data.total;
+      document.getElementById('library-apply').style.display = data.items.length ? 'block' : 'none';
+      document.getElementById('library-scan').textContent = '🔄 Actualizar lista';
+    } catch (err) {
+      rows.textContent = err.message;
+      document.getElementById('library-page').textContent = 'Error';
+    }
+  }
+
+  async function applyLibraryChanges() {
+    const items = [...document.querySelectorAll('.library-row')].map(row => ({
+      path: row.dataset.path,
+      artist: row.querySelector('[data-field="artist"]').value,
+      title: row.querySelector('[data-field="title"]').value,
+    }));
+    if (!items.length) return;
+    const button = document.getElementById('library-apply');
+    button.disabled = true;
+    try {
+      const res = await fetch(apiUrl('/library/apply'), {
+        method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({items}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'No se pudieron guardar los cambios');
+      const errors = data.errors || [];
+      addLog(`✅ Biblioteca: ${data.updated.length} normalizados, ${data.renamed || 0} renombrados, ${data.duplicates_removed || 0} copias idénticas eliminadas${errors.length ? `, ${errors.length} con error` : ''}`, errors.length ? 'err' : 'ok');
+      await loadLibraryPage(0);
+    } catch (err) {
+      addLog('❌ ' + err.message, 'err');
+    } finally { button.disabled = false; }
   }
 
   // Load files on start

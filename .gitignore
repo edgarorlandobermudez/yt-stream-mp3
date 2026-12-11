@@ -8,6 +8,7 @@ __pycache__/
 
 # ─── Entornos virtuales ───────────────────────────────────────────
 .venv/
+.run/
 venv/
 env/
 ENV/

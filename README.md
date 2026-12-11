@@ -9,8 +9,8 @@ Descargador de audio en formato **MP3** desde YouTube, usando Python y `yt-dlp`.
 | Dependencia | Instalación |
 |-------------|-------------|
 | Python 3.10+ | [python.org](https://www.python.org/) |
-| `yt-dlp` | `pip install -r requirements.txt` |
-| `static-ffmpeg` | `pip install -r requirements.txt` (incluye ffmpeg automáticamente) |
+| `uv` | Gestor de Python y dependencias: [instalación](https://docs.astral.sh/uv/getting-started/installation/) |
+| Python | `uv` instala la versión exacta indicada en `.python-version` (3.14.3) |
 | Runtime JS para YouTube | `Deno 2+` o `Node.js 20+` recomendado. La app intenta detectar uno automáticamente. |
 
 > **No necesitas instalar ffmpeg manualmente.** El paquete `static-ffmpeg` lo descarga e integra automáticamente.
@@ -26,8 +26,8 @@ Descargador de audio en formato **MP3** desde YouTube, usando Python y `yt-dlp`.
 git clone <URL-del-repo>
 cd yt-stream-mp3
 
-# 2. Instala las dependencias de Python
-pip install -r requirements.txt
+# 2. Instala Python 3.14.3 y las dependencias bloqueadas con uv
+./start.sh
 ```
 
 ---
@@ -37,7 +37,17 @@ pip install -r requirements.txt
 La interfaz web funciona en **cualquier dispositivo** con navegador: Linux, Windows, Mac, Android, iOS.
 
 ```bash
-python3 app.py
+./start.sh
+```
+
+El primer inicio instala Python 3.14.3 y sincroniza las librerías desde
+`pyproject.toml` y `uv.lock`. Abre `http://127.0.0.1:5000`. Para cerrar la
+aplicación ejecuta `./stop.sh`; el registro queda en `.run/app.log`.
+
+Para cambiar el host o puerto al iniciar:
+
+```bash
+YT_STREAM_MP3_HOST=127.0.0.1 YT_STREAM_MP3_PORT=8516 ./start.sh
 ```
 
 Luego abre en tu navegador:
@@ -69,6 +79,8 @@ El endpoint `GET /health` se usa para el estado de la tarjeta en el portal.
 	- **⬇ Guardar**
 	- **✕ Eliminar archivo individual**
 - Botón **🗑 Eliminar archivos descargados** para limpiar todo
+- Módulo **Normalizar biblioteca musical** para revisar archivos en `/home/ebermudez/MUSICA`, corregir artista y canción, y guardar ambos campos en las etiquetas del audio y el nombre `Artista - Canción.extensión`. Muestra 100 archivos por página y permite revisar antes de aplicar.
+- Si varias pistas terminan con el mismo nombre, compara tamaño y contenido: elimina solo copias idénticas y mantiene las versiones distintas con sufijos cortos como `(2)`.
 
 ---
 

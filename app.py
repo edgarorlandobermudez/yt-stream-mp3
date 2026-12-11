@@ -59,6 +59,14 @@ from yt_mp3 import (
     _TITLE_NOISE,
 )
 import yt_dlp
+from audio_library import (
+    DEFAULT_MUSIC_DIR,
+    SUPPORTED_AUDIO,
+    apply_normalization_batch,
+    clean_component,
+    normalized_destination,
+    read_artist_title,
+)
 
 # Spotify resolver (sin credenciales — usa embed público)
 from spotify_resolver import (
@@ -258,6 +266,75 @@ def _run_yt_dlp_diagnostic(
 @app.route("/")
 def index():
     return render_template("index.html")
+
+
+def _music_root() -> Path:
+    return DEFAULT_MUSIC_DIR.expanduser().resolve()
+
+
+@app.route("/library/scan")
+def scan_music_library():
+    """Return a page of audio files for preview without changing anything."""
+    root = _music_root()
+    if not root.is_dir():
+        return jsonify({"error": f"No existe la carpeta de música: {root}"}), 404
+    try:
+        offset = max(0, int(request.args.get("offset", 0)))
+        limit = min(200, max(1, int(request.args.get("limit", 100))))
+    except ValueError:
+        return jsonify({"error": "paginación inválida"}), 400
+    files = sorted(
+        (path for path in root.rglob("*") if path.is_file() and path.suffix.lower() in SUPPORTED_AUDIO),
+        key=lambda path: str(path).casefold(),
+    )
+    page = files[offset:offset + limit]
+    items = []
+    for path in page:
+        artist, title = read_artist_title(path)
+        items.append({"path": str(path.relative_to(root)), "name": path.name,
+                      "artist": artist, "title": title})
+    return jsonify({"root": str(root), "total": len(files), "offset": offset,
+                    "limit": limit, "items": items})
+
+
+@app.route("/library/apply", methods=["POST"])
+def apply_music_library_changes():
+    """Write reviewed artist/title tags and normalize filenames."""
+    root = _music_root()
+    data = request.get_json(silent=True) or {}
+    items = data.get("items")
+    if not isinstance(items, list) or not items or len(items) > 200:
+        return jsonify({"error": "Selecciona entre 1 y 200 archivos"}), 400
+    plans = []
+    seen_sources = set()
+    for item in items:
+        try:
+            relative = Path(item.get("path", ""))
+            source = (root / relative).resolve(strict=True)
+            source.relative_to(root)
+        except (AttributeError, OSError, ValueError):
+            return jsonify({"error": "Ruta de archivo inválida"}), 400
+        if not source.is_file() or source.suffix.lower() not in SUPPORTED_AUDIO:
+            return jsonify({"error": "Archivo de audio inválido"}), 400
+        artist, title = clean_component(item.get("artist")), clean_component(item.get("title"))
+        if not artist or not title:
+            return jsonify({"error": f"Artista y canción son obligatorios: {source.name}"}), 400
+        source_key = str(source)
+        if source_key in seen_sources:
+            return jsonify({"error": f"Archivo repetido en la selección: {source.name}"}), 400
+        seen_sources.add(source_key)
+        destination = normalized_destination(source, artist, title)
+        plans.append((source, destination, artist, title))
+    result = apply_normalization_batch(plans)
+    for item in result["updated"]:
+        item["old"] = str(Path(item["old"]).relative_to(root))
+        item["new"] = str(Path(item["new"]).relative_to(root))
+    for item in result["errors"]:
+        try:
+            item["file"] = str(Path(item["file"]).relative_to(root))
+        except ValueError:
+            pass
+    return jsonify(result)
 
 
 @app.route("/health")

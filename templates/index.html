@@ -399,12 +399,12 @@
   <div id="catalog-warnings"></div>
   <div id="catalog-copy-controls" style="display:none;margin:14px 0;padding:12px;border:1px solid var(--border);border-radius:8px">
     <strong>📁 Copiar canciones seleccionadas</strong>
-    <p style="color:var(--muted);font-size:.85rem;margin:5px 0 10px">Marca las canciones que quieres incluir. Se copiarán; los originales permanecerán en su ubicación.</p>
+    <p style="color:var(--muted);font-size:.85rem;margin:5px 0 10px">Las canciones encontradas ya aparecen seleccionadas. Desmarca las que no quieras; las copias conservarán los originales.</p>
     <div class="row">
       <input id="catalog-copy-folder" type="text" maxlength="100" placeholder="Nombre de la carpeta, por ejemplo TOP-INGLES" />
       <button class="btn-secondary" id="catalog-copy-button" onclick="copySelectedCatalogTracks()">📁 Crear carpeta y copiar</button>
     </div>
-    <p id="catalog-copy-status" style="color:var(--muted);margin:8px 0 0"></p>
+    <p id="catalog-copy-status" style="color:var(--muted);margin:8px 0 0">Selecciona una lista para preparar las canciones.</p>
   </div>
   <div id="catalog-results"></div>
 </section>
@@ -1082,6 +1082,7 @@
       if (!res.ok) throw new Error(data.error || 'No se pudo revisar la lista');
       currentCatalogFolder = data.catalog_folder;
       document.getElementById('catalog-copy-controls').style.display = 'block';
+      document.getElementById('catalog-copy-status').textContent = `${data.found} canción(es) encontrada(s) preseleccionada(s); ${data.missing} faltante(s).`;
       summary.textContent = `${data.total} canciones: ${data.found} encontradas y ${data.missing} faltantes. Carpeta creada: ${data.catalog_path}`;
       const warningNode = document.getElementById('catalog-warnings');
       if (data.warnings && data.warnings.length) {
@@ -1102,6 +1103,7 @@
         selectLabel.style.cssText = 'display:flex;align-items:center;gap:8px;margin-top:9px';
         const select = document.createElement('input'); select.type = 'checkbox';
         select.className = 'catalog-select'; select.value = track.id; select.disabled = !track.local_path;
+        select.checked = Boolean(track.local_path);
         const selectText = document.createElement('span');
         selectText.textContent = track.local_path ? 'Incluir en la carpeta' : 'Disponible para copiar después de descargar';
         selectLabel.append(select, selectText); row.append(selectLabel);

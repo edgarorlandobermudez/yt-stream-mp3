@@ -304,6 +304,20 @@ def _sync_mounts() -> list[Path]:
     return sorted(set(roots), key=str)
 
 
+def _sync_local_destination() -> Path:
+    """Default local music destination, configurable for another machine."""
+    configured = os.environ.get("YT_STREAM_MP3_SYNC_DESTINATION")
+    return Path(configured).expanduser().resolve() if configured else (Path.home() / "iPhoneMusic" / "Music").resolve()
+
+
+def _sync_allowed_roots() -> list[Path]:
+    roots = _sync_mounts()
+    local_destination = _sync_local_destination()
+    if local_destination.is_dir():
+        roots.append(local_destination)
+    return sorted(set(roots), key=str)
+
+
 def _sync_folder_size(folder: Path) -> tuple[int, int]:
     total = count = 0
     for current, _dirs, files in os.walk(folder, followlinks=False):
@@ -536,18 +550,27 @@ def sync_devices():
             "writable": os.access(root, os.W_OK),
             "kind": "afc-documents" if is_afc else "filesystem",
         })
+    local_destination = _sync_local_destination()
+    if local_destination.is_dir():
+        devices.append({
+            "path": str(local_destination),
+            "name": "Carpeta local de música",
+            "free_bytes": _sync_free_bytes(local_destination),
+            "writable": os.access(local_destination, os.W_OK),
+            "kind": "local-folder",
+        })
     devices.sort(key=lambda device: (device["kind"] not in {"kio-afc", "afc-documents"}, device["kind"] != "kio-afc", device["name"].casefold()))
     return jsonify({"devices": devices, "source": str(_music_root())})
 
 
 def _sync_target(device: str, subfolder: str, *, create: bool = False) -> tuple[Path, Path]:
-    """Resolve a requested path while keeping it inside a currently mounted device."""
+    """Resolve a requested path inside an available mount or configured local folder."""
     if (".." in Path(subfolder).parts or Path(subfolder).is_absolute()
             or "://" in subfolder or subfolder.casefold().startswith("afc:")):
         raise ValueError("Ruta de destino no válida")
     device_root = Path(device).resolve(strict=True)
-    if device_root not in _sync_mounts() or not device_root.is_dir():
-        raise ValueError("El dispositivo ya no está montado o no es un destino admitido")
+    if device_root not in _sync_allowed_roots() or not device_root.is_dir():
+        raise ValueError("El destino ya no está disponible o no está admitido")
     target = device_root / subfolder if subfolder else device_root
     target.resolve().relative_to(device_root)
     if create:
@@ -650,11 +673,7 @@ def sync_copy():
             free = _sync_free_bytes(device)
         else:
             device_root = Path(device).resolve(strict=True)
-            if device_root not in _sync_mounts():
-                return jsonify({"error": "El dispositivo ya no está montado"}), 400
-            target = device_root / subfolder if subfolder else device_root
-            target.resolve().relative_to(device_root)
-            target.mkdir(parents=True, exist_ok=True)
+            device_root, target = _sync_target(device, subfolder, create=True)
             free = _sync_free_bytes(device_root)
         required = sum(_sync_audio_size(root / name)[0] for name in selected)
         if free is not None and required > free:
@@ -725,10 +744,7 @@ def sync_compare():
             return jsonify({"error": f"No se pudo comparar con el contenido de Dolphin: {exc}"}), 502
     try:
         device_root = Path(device).resolve(strict=True)
-        if device_root not in _sync_mounts() or not device_root.is_dir():
-            raise ValueError
-        target = device_root / subfolder if subfolder else device_root
-        target.resolve().relative_to(device_root)
+        device_root, target = _sync_target(device, subfolder)
         root = _music_root()
         source_files = []
         conflicting_roots = set()

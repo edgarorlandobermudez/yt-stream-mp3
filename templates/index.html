@@ -409,6 +409,39 @@
   <div id="catalog-results"></div>
 </section>
 
+<section class="card" id="device-sync-section">
+  <h2 style="font-size:1.1rem;margin-bottom:8px">📲 Sincronizar música con un dispositivo</h2>
+  <p style="color:var(--muted);font-size:.88rem;line-height:1.5;margin-bottom:12px">Selecciona una o varias carpetas de <code>/home/ebermudez/MUSICA</code>. Revisaré el espacio disponible antes de copiar. Si una carpeta ya existe, combinaré su contenido y actualizaré los archivos con el mismo nombre. Elige el dispositivo y navega con <b>Elegir carpeta destino</b>; escribe una ruta relativa como <code>com.foobar2000.mobile</code>, no la URL <code>afc://...</code>.</p>
+  <div class="row" style="align-items:end">
+    <div><label for="sync-device">Dispositivo montado</label><select id="sync-device"><option value="">Buscando dispositivos…</option></select></div>
+    <div><label for="sync-subfolder">Carpeta de destino dentro del dispositivo</label><input id="sync-subfolder" type="text" value="Music" placeholder="Music" oninput="validateSyncPathInput()">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+        <button class="btn-secondary" onclick="browseSyncDestination()" style="width:auto;margin:0;padding:8px 12px">📂 Elegir carpeta destino</button>
+        <button class="btn-secondary" onclick="openSyncDestination()" style="width:auto;margin:0;padding:8px 12px">↗ Abrir carpeta en Dolphin</button>
+      </div>
+    </div>
+  </div>
+  <p id="sync-device-space" style="color:var(--muted);font-size:.85rem;margin:8px 0"></p>
+  <div id="sync-destination-browser" style="display:none;border:1px solid var(--border);border-radius:8px;padding:12px;margin:8px 0">
+    <div style="display:flex;justify-content:space-between;gap:10px;align-items:center;flex-wrap:wrap">
+      <strong id="sync-browser-path" style="overflow-wrap:anywhere"></strong>
+      <div style="display:flex;gap:8px"><button class="btn-secondary" onclick="browseSyncParent()" style="width:auto;margin:0;padding:7px 10px">↑ Subir</button><button class="btn-secondary" onclick="chooseSyncCurrentFolder()" style="width:auto;margin:0;padding:7px 10px">Usar esta carpeta</button></div>
+    </div>
+    <div id="sync-browser-folders" style="margin-top:8px"></div>
+  </div>
+  <div style="display:flex;gap:12px;align-items:center;margin:12px 0"><label style="margin:0"><input id="sync-select-all" type="checkbox" onchange="toggleSyncFolders(this.checked)"> Seleccionar todas</label><button class="btn-secondary" onclick="loadSyncModule()" style="width:auto;margin:0;padding:7px 12px">↻ Actualizar</button></div>
+  <div id="sync-folder-list"><p style="color:var(--muted)">Cargando carpetas…</p></div>
+  <p id="sync-total" style="color:var(--muted);margin:10px 0"></p>
+  <button class="btn-secondary" id="sync-compare-button" onclick="compareSyncFolders()">🔎 Comparar origen con destino</button>
+  <div id="sync-compare-results" style="margin-top:10px"></div>
+  <button class="btn" id="sync-copy-button" onclick="copySyncFolders()">📁 Sincronizar solo lo que falta</button>
+  <p id="sync-status" role="status" style="color:var(--muted);margin-top:10px"></p>
+  <div id="sync-progress-wrap" style="display:none;margin-top:10px">
+    <progress id="sync-progress-bar" max="100" value="0" style="width:100%;height:18px"></progress>
+    <p id="sync-progress-label" role="status" style="color:var(--muted);margin:5px 0"></p>
+  </div>
+</section>
+
 <!-- Progress -->
 <div class="card" id="progress-section">
   <div class="prog-header">
@@ -472,6 +505,123 @@
   let currentCatalogFolder = '';
   const catalogDownloadQueue = [];
   let activeCatalogDownload = null;
+  let syncFolders = [];
+  let syncBrowserPath = '';
+  const formatBytes = (bytes) => { if (bytes == null) return 'desconocido'; const units=['B','KB','MB','GB','TB']; let n=bytes, i=0; while(n>=1024 && i<units.length-1){n/=1024;i++;} return `${n.toFixed(i ? 1 : 0)} ${units[i]}`; };
+  async function loadSyncModule() {
+    const deviceSelect=document.getElementById('sync-device');
+    const list=document.getElementById('sync-folder-list');
+    try {
+      const [deviceRes, folderRes]=await Promise.all([fetch(apiUrl('/sync/devices')),fetch(apiUrl('/sync/scan'))]);
+      const deviceData=await deviceRes.json(), folderData=await folderRes.json();
+      if(folderData.error) throw new Error(folderData.error);
+      const previous=deviceSelect.value;
+      deviceSelect.innerHTML='';
+      if(!deviceData.devices.length) deviceSelect.add(new Option('No se detectaron dispositivos montados',''));
+      deviceData.devices.forEach(device=>deviceSelect.add(new Option(`${device.name}${device.writable?'':' (solo lectura)'} — ${device.path}`,device.path)));
+      if(deviceData.devices.some(item=>item.path===previous)) deviceSelect.value=previous;
+      showSyncSpace();
+      deviceSelect.onchange=showSyncSpace;
+      syncFolders=folderData.folders;
+      list.innerHTML='';
+      if(!syncFolders.length) list.innerHTML='<p style="color:var(--muted)">No hay subcarpetas en la biblioteca.</p>';
+      syncFolders.forEach(folder=>{
+        const row=document.createElement('label'); row.style.cssText='display:flex;align-items:center;gap:10px;padding:10px;border:1px solid var(--border);border-radius:8px;margin:6px 0;color:var(--text)';
+        const check=document.createElement('input'); check.type='checkbox'; check.className='sync-folder-check'; check.value=folder.name; check.onchange=updateSyncTotal;
+        const title=document.createElement('span'); title.style.flex='1'; title.textContent=folder.name;
+        const meta=document.createElement('small'); meta.style.color='var(--muted)'; meta.textContent=`${folder.files} audios · ${formatBytes(folder.bytes)}`;
+        row.append(check,title,meta); list.append(row);
+      });
+      updateSyncTotal();
+      document.getElementById('sync-status').textContent=deviceData.devices.length?'Dispositivo detectado. Confirma el espacio y la carpeta antes de copiar.':'Conecta el dispositivo y móntalo en Dolphin; luego pulsa Actualizar.';
+    } catch(error) { list.textContent=error.message; }
+  }
+  function showSyncSpace(){ const item=[...document.getElementById('sync-device').options].find(option=>option.value===document.getElementById('sync-device').value); const device=item && item.value; document.getElementById('sync-device-space').textContent=device ? `Destino: ${device}` : 'Espacio libre: no disponible'; fetch(apiUrl('/sync/devices')).then(r=>r.json()).then(data=>{const found=data.devices.find(d=>d.path===device); if(!found)return; const input=document.getElementById('sync-subfolder'); if(found.kind==='afc-documents' && input.value==='Music')input.value=''; const capacity=found.free_bytes==null?'espacio libre no informado por el dispositivo':`espacio libre estimado: ${formatBytes(found.free_bytes)}`; const note=found.kind==='kio-afc'?'Destino conectado mediante Dolphin; sus carpetas Music, Books y DCIM están disponibles. ':found.kind==='afc-documents'?'Este montaje solo muestra documentos de apps, no la biblioteca de Apple Music. ':''; document.getElementById('sync-device-space').textContent=`${capacity}. ${note}${found.writable?'':'El dispositivo parece ser de solo lectura. '}${device}`;}); }
+  function toggleSyncFolders(checked){ document.querySelectorAll('.sync-folder-check').forEach(item=>item.checked=checked); updateSyncTotal(); }
+  function validateSyncPathInput(){ const value=document.getElementById('sync-subfolder').value.trim(); const invalid=/^afc:\/\//i.test(value); document.getElementById('sync-copy-button').disabled=invalid; document.getElementById('sync-compare-button').disabled=invalid; if(invalid)document.getElementById('sync-status').textContent='Esta es una URL, no una carpeta relativa. Selecciona “iPhone (Documentos)” como dispositivo y usa “Elegir carpeta destino” para navegar.'; }
+  function updateSyncTotal(){ const chosen=[...document.querySelectorAll('.sync-folder-check:checked')].map(item=>syncFolders.find(folder=>folder.name===item.value)).filter(Boolean); const total=chosen.reduce((sum,folder)=>sum+folder.bytes,0); document.getElementById('sync-total').textContent=`${chosen.length} carpeta(s) seleccionada(s) · ${formatBytes(total)} estimados`; document.getElementById('sync-select-all').checked=syncFolders.length>0 && chosen.length===syncFolders.length; }
+  async function browseSyncDestination(path=document.getElementById('sync-subfolder').value){ const device=document.getElementById('sync-device').value; const browser=document.getElementById('sync-destination-browser'); const list=document.getElementById('sync-browser-folders'); if(!device){document.getElementById('sync-status').textContent='Selecciona primero un dispositivo montado.';return;} syncBrowserPath=path.trim().replace(/^\/+|\/+$/g,''); browser.style.display='block'; list.textContent='Cargando carpetas…'; try{const response=await fetch(apiUrl('/sync/browse'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({device,path:syncBrowserPath})});const data=await response.json();if(!response.ok)throw new Error(data.error||'No se pudieron listar las carpetas');syncBrowserPath=data.path;document.getElementById('sync-browser-path').textContent=`${device}${syncBrowserPath?'/'+syncBrowserPath:''}`;list.innerHTML='';if(!data.folders.length){list.textContent='No hay subcarpetas en esta ubicación. Usa “Subir” para volver o “Usar esta carpeta” para seleccionar esta ubicación.';return;}data.folders.forEach(folder=>{const button=document.createElement('button');button.type='button';button.className='btn-secondary';button.style.cssText='text-align:left;margin:5px 6px 0 0;padding:8px 10px;width:auto';button.textContent=`📁 ${folder.name}`;button.onclick=()=>browseSyncDestination(syncBrowserPath?`${syncBrowserPath}/${folder.name}`:folder.name);list.append(button);});}catch(error){list.textContent=error.message;} }
+  function browseSyncParent(){if(!syncBrowserPath)return;const parts=syncBrowserPath.split('/');parts.pop();browseSyncDestination(parts.join('/'));}
+  function chooseSyncCurrentFolder(){document.getElementById('sync-subfolder').value=syncBrowserPath;document.getElementById('sync-destination-browser').style.display='none';document.getElementById('sync-status').textContent=`Destino seleccionado: ${syncBrowserPath||'raíz del dispositivo'}.`;}
+  async function openSyncDestination(){const device=document.getElementById('sync-device').value;const status=document.getElementById('sync-status');if(!device){status.textContent='Selecciona primero un dispositivo montado.';return;}try{const response=await fetch(apiUrl('/sync/open'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({device,path:document.getElementById('sync-subfolder').value})});const data=await response.json();if(!response.ok)throw new Error(data.error||'No se pudo abrir el destino');status.textContent=`Carpeta abierta: ${data.opened}`;}catch(error){status.textContent=error.message;}}
+  async function compareSyncFolders(){
+    const folders=[...document.querySelectorAll('.sync-folder-check:checked')].map(item=>item.value);
+    const results=document.getElementById('sync-compare-results');
+    const device=document.getElementById('sync-device').value;
+    const subfolder=document.getElementById('sync-subfolder').value;
+    if(/^afc:\/\//i.test(subfolder.trim())){validateSyncPathInput();return;}
+    if(!device||!folders.length){results.textContent='Elige un dispositivo y al menos una carpeta para comparar.';return;}
+    results.textContent='Comparando los audios del origen y del destino…';
+    try {
+      const response=await fetch(apiUrl('/sync/compare'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folders,device,subfolder})});
+      const data=await response.json(); if(!response.ok)throw new Error(data.error||'No se pudo comparar');
+      const tracks=[...(data.present_tracks||[]).map(item=>({...item,state:'present'})),...data.missing.map(item=>({...item,state:'missing'})),...(data.conflicts||[]).map(item=>({...item,state:'conflict'}))].sort((a,b)=>a.path.localeCompare(b.path,undefined,{sensitivity:'base'}));
+      results.innerHTML='';
+      const summary=document.createElement('p'); summary.style.cssText='color:var(--text);margin:8px 0';
+      summary.textContent=`Origen: ${data.total} audios · Destino: ${data.present} presentes · Faltan: ${data.missing.length} (${formatBytes(data.missing_bytes)}) · Conflictos de carpeta: ${(data.conflicts||[]).length}. Destino: ${data.target}`; results.append(summary);
+      const controls=document.createElement('div'); controls.style.cssText='display:flex;gap:8px;flex-wrap:wrap;margin:8px 0';
+      const filter=document.createElement('select'); filter.className='input'; filter.style.cssText='max-width:220px;padding:8px';
+      [['all','Todos los audios'],['present','Ya están en destino'],['missing','Faltan en destino'],['conflict','Conflicto de carpeta']].forEach(([value,label])=>filter.add(new Option(label,value)));
+      const search=document.createElement('input'); search.className='input'; search.placeholder='Buscar por nombre o carpeta…'; search.style.cssText='flex:1;min-width:220px;padding:8px';
+      controls.append(filter,search); results.append(controls);
+      const count=document.createElement('small'); count.style.color='var(--muted)'; results.append(count);
+      const list=document.createElement('div'); list.style.cssText='max-height:320px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:8px;margin-top:6px'; results.append(list);
+      const render=()=>{
+        const query=search.value.trim().toLocaleLowerCase();
+        const shown=tracks.filter(track=>(filter.value==='all'||track.state===filter.value)&&(!query||track.path.toLocaleLowerCase().includes(query)));
+        count.textContent=`${shown.length} audio(s) en la vista · ${shown.filter(item=>item.state==='present').length} presentes · ${shown.filter(item=>item.state==='missing').length} faltantes · ${shown.filter(item=>item.state==='conflict').length} bloqueados por conflicto`;
+        list.innerHTML='';
+        const visible=shown.slice(0,500);
+        visible.forEach(track=>{
+          const row=document.createElement('div'); row.style.cssText='display:flex;justify-content:space-between;gap:10px;padding:6px 2px;border-bottom:1px solid var(--border)';
+          const path=document.createElement('span'); path.textContent=`${track.state==='present'?'✓':track.state==='conflict'?'⚠':'＋'} ${track.path}`;
+          const detail=document.createElement('small'); detail.style.color=track.state==='present'?'var(--green)':track.state==='conflict'?'var(--accent)':'var(--muted)'; detail.textContent=`${track.state==='present'?'En destino':track.state==='conflict'?'Bloqueado: el nombre de carpeta es un archivo':'Falta'} · ${formatBytes(track.bytes)}`;
+          row.append(path,detail); list.append(row);
+        });
+        if(shown.length>visible.length){const more=document.createElement('p');more.style.color='var(--muted)';more.textContent=`Mostrando 500 de ${shown.length}; escribe para filtrar.`;list.append(more);}
+        if(!shown.length)list.textContent='No hay audios que coincidan con este filtro.';
+      };
+      filter.onchange=render; search.oninput=render; render();
+    } catch(error){results.textContent=error.message;}
+  }
+  async function copySyncFolders(){
+    const folders=[...document.querySelectorAll('.sync-folder-check:checked')].map(item=>item.value);
+    const device=document.getElementById('sync-device').value;
+    const button=document.getElementById('sync-copy-button');
+    const status=document.getElementById('sync-status');
+    const destinationInput=document.getElementById('sync-subfolder').value.trim();
+    const progressWrap=document.getElementById('sync-progress-wrap');
+    const progressBar=document.getElementById('sync-progress-bar');
+    const progressLabel=document.getElementById('sync-progress-label');
+    if(/^afc:\/\//i.test(destinationInput)){validateSyncPathInput();return;}
+    if(!device){status.textContent='No hay un dispositivo montado. Conéctalo y actualiza la lista.';return;}
+    if(!folders.length){status.textContent='Selecciona al menos una carpeta.';return;}
+    const total=folders.reduce((sum,name)=>sum+(syncFolders.find(folder=>folder.name===name)?.bytes||0),0);
+    const deviceLabel=document.getElementById('sync-device').selectedOptions[0]?.textContent||device;
+    const afcWarning=device==='afc://iphone/'?'\n\nDolphin copiará los archivos al iPhone. Esto no los importa a la biblioteca de Apple Music.':'';
+    if(!confirm(`Se copiarán ${folders.length} carpeta(s), aproximadamente ${formatBytes(total)}, en ${deviceLabel} → ${destinationInput||'(raíz del dispositivo)'}. Los archivos que ya existan se omitirán, sin reemplazarlos.${afcWarning}\n¿Continuar?`))return;
+    button.disabled=true; progressWrap.style.display='block'; progressBar.value=0;
+    progressLabel.textContent='Iniciando…'; status.textContent='Preparando la sincronización. No desconectes el dispositivo.';
+    try {
+      const response=await fetch(apiUrl('/sync/copy'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folders,device,subfolder:destinationInput})});
+      const result=await response.json(); if(!response.ok)throw new Error(result.error||'No se pudo copiar');
+      let state;
+      do {
+        await new Promise(resolve=>setTimeout(resolve,1000));
+        const poll=await fetch(apiUrl(`/sync/progress/${result.job_id}`)); state=await poll.json();
+        if(!poll.ok)throw new Error(state.error||'Se perdió el estado de la sincronización');
+        const percent=state.total?Math.floor(state.done*100/state.total):0;
+        progressBar.value=percent;
+        progressLabel.textContent=state.total?`${percent}% · ${state.copied||0} audios copiados · ${state.skipped||0} omitidos · faltan ${state.total-state.done} de ${state.total}${state.current?` · ${state.current}`:''}`:'Contando audios…';
+        status.textContent='Copiando mediante Dolphin/KIO… No desconectes el dispositivo.';
+      } while(state.status==='running');
+      if(state.status==='error')throw new Error(`Se detuvo después de ${state.done} de ${state.total} archivos: ${state.error}`);
+      progressBar.value=100; progressLabel.textContent=`100% · ${state.copied||0} audios copiados · ${state.skipped||0} omitidos · faltan 0`;
+      status.textContent=`Sincronización completada en ${result.target}. Espacio libre antes de copiar: ${formatBytes(result.free_bytes)}.`;
+    } catch(error) { status.textContent=error.message; }
+    finally { button.disabled=false; showSyncSpace(); }
+  }
+  loadSyncModule();
 
   const SOURCE_CONFIG = {
     youtube: {

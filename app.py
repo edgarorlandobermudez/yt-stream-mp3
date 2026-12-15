@@ -14,6 +14,7 @@ import sys
 import threading
 import tempfile
 import json
+from urllib.parse import quote, unquote
 from pathlib import Path
 
 import requests
@@ -275,6 +276,505 @@ def index():
 
 def _music_root() -> Path:
     return DEFAULT_MUSIC_DIR.expanduser().resolve()
+
+
+def _sync_mounts() -> list[Path]:
+    """Return actual device mounts, excluding empty directories below /media and /mnt."""
+    roots = []
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    gvfs_base = None
+    if uid is not None:
+        gvfs_base = Path(f"/run/user/{uid}/gvfs")
+    # GVFS exposes each connected device as a child of its FUSE mount.
+    if gvfs_base and gvfs_base.is_dir():
+        try:
+            roots.extend(child.resolve() for child in gvfs_base.iterdir() if child.is_dir())
+        except OSError:
+            pass
+    candidates = [Path("/media") / os.environ.get("USER", ""), Path("/mnt")]
+    for base in candidates:
+        if not base.is_dir():
+            continue
+        try:
+            # These locations often contain stale, root-owned directories after
+            # removable media has been disconnected. Only trust real mounts.
+            roots.extend(child.resolve() for child in base.iterdir() if child.is_dir() and child.is_mount())
+        except OSError:
+            continue
+    return sorted(set(roots), key=str)
+
+
+def _sync_folder_size(folder: Path) -> tuple[int, int]:
+    total = count = 0
+    for current, _dirs, files in os.walk(folder, followlinks=False):
+        for name in files:
+            path = Path(current) / name
+            try:
+                if path.is_file():
+                    total += path.stat().st_size
+                    if path.suffix.casefold() in SUPPORTED_AUDIO:
+                        count += 1
+            except OSError:
+                continue
+    return total, count
+
+
+def _sync_audio_files(folder: Path) -> list[Path]:
+    """Return supported audio tracks under a selected source folder."""
+    return [path for path in folder.rglob("*")
+            if path.is_file() and not path.is_symlink()
+            and path.suffix.casefold() in SUPPORTED_AUDIO]
+
+
+def _sync_audio_size(folder: Path) -> tuple[int, int]:
+    tracks = _sync_audio_files(folder)
+    size = 0
+    for track in tracks:
+        try:
+            size += track.stat().st_size
+        except OSError:
+            continue
+    return size, len(tracks)
+
+
+def _sync_free_bytes(device_root: Path | str) -> int | None:
+    """Read free space from mounted storage or query iOS over libimobiledevice."""
+    device_path = str(device_root)
+    device_id = None
+    match = re.search(r"afc:host=([^,]+)", device_path)
+    is_kio = device_path == "afc://iphone/"
+    if is_kio:
+        try:
+            result = subprocess.run(["idevice_id", "-l"], capture_output=True, text=True,
+                                    check=True, timeout=5)
+            device_id = next((line.strip() for line in result.stdout.splitlines() if line.strip()), None)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    elif match:
+        device_id = match.group(1)
+    if device_id:
+        try:
+            result = subprocess.run(
+                ["ideviceinfo", "-u", device_id, "-q", "com.apple.disk_usage",
+                 "-k", "AmountDataAvailable"],
+                capture_output=True, text=True, check=True, timeout=5,
+            )
+            return int(result.stdout.strip())
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    if is_kio:
+        return None
+    try:
+        usage = os.statvfs(device_path)
+        return usage.f_bavail * usage.f_frsize
+    except OSError:
+        return None
+
+
+_KIO_AFC_DEVICE = "afc://iphone/"
+_sync_jobs = {}
+_sync_jobs_lock = threading.Lock()
+
+
+def _sync_job_worker(job_id, selected, device, subfolder):
+    """Copy one file at a time so the browser can report real progress."""
+    import shutil
+    job = _sync_jobs[job_id]
+    try:
+        root = _music_root()
+        sources = [root / name for name in selected]
+        files = [p for source in sources for p in _sync_audio_files(source)]
+        job.update(total=len(files), done=0, current="Preparando…")
+        if device == _KIO_AFC_DEVICE:
+            checked_remote_dirs = set()
+            remote_names_cache = {}
+            for source_root in sources:
+                root_rel = source_root.relative_to(root)
+                remote_source_root = _kio_url(device, "/".join([subfolder, str(root_rel)]))
+                if _kio_exists(remote_source_root) and not _kio_is_directory(remote_source_root):
+                    skipped_in_folder = len(_sync_audio_files(source_root))
+                    job.update(done=job["done"] + skipped_in_folder,
+                               skipped=job.get("skipped", 0) + skipped_in_folder,
+                               current=f"{source_root.name}: existe un archivo con ese nombre; carpeta omitida")
+                    continue
+                for source in _sync_audio_files(source_root):
+                    rel = source.relative_to(root)
+                    parent_parts = rel.parent.parts
+                    remote_dir = _kio_url(device, subfolder)
+                    for depth in range(1, len(parent_parts) + 1):
+                        remote_dir = _kio_url(device, "/".join([subfolder, *parent_parts[:depth]]))
+                        if remote_dir not in checked_remote_dirs:
+                            _kio_ensure_directory(remote_dir)
+                            checked_remote_dirs.add(remote_dir)
+                    if remote_dir not in remote_names_cache:
+                        remote_names_cache[remote_dir] = {
+                            name.casefold() for name in _kio_list_names(remote_dir.rstrip("/") + "/", timeout=30)
+                        }
+                    existing_names = remote_names_cache[remote_dir]
+                    if source.name.casefold() in existing_names:
+                        job.update(done=job["done"] + 1, skipped=job.get("skipped", 0) + 1, current=source.name)
+                        continue
+                    result = subprocess.run(["kioclient5", "--noninteractive", "--platform", "offscreen", "copy", source.resolve().as_uri(), remote_dir], capture_output=True, text=True, check=False, timeout=3600)
+                    if result.returncode:
+                        raise OSError((result.stderr or result.stdout or f"Falló {source.name}").strip())
+                    existing_names.add(source.name.casefold())
+                    job.update(done=job["done"] + 1, copied=job.get("copied", 0) + 1, current=source.name)
+        else:
+            device_root = Path(device).resolve(strict=True)
+            target = device_root / subfolder if subfolder else device_root
+            target.mkdir(parents=True, exist_ok=True)
+            for source_root in sources:
+                for source in _sync_audio_files(source_root):
+                    rel = source.relative_to(root)
+                    dest = target / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    if dest.exists():
+                        job.update(done=job["done"] + 1, skipped=job.get("skipped", 0) + 1, current=source.name)
+                        continue
+                    shutil.copy2(source, dest)
+                    job.update(done=job["done"] + 1, copied=job.get("copied", 0) + 1, current=source.name)
+        job.update(status="completed", current="")
+    except Exception as exc:
+        job.update(status="error", error=str(exc))
+
+
+@app.route("/sync/progress/<job_id>")
+def sync_progress(job_id):
+    with _sync_jobs_lock:
+        job = _sync_jobs.get(job_id)
+        if not job:
+            return jsonify({"error": "No se encontró la sincronización"}), 404
+        return jsonify(dict(job))
+
+
+def _kio_url(device: str, relative: str = "") -> str:
+    if device != _KIO_AFC_DEVICE:
+        raise ValueError("Dispositivo KIO no válido")
+    if ".." in Path(relative).parts or Path(relative).is_absolute() or "://" in relative:
+        raise ValueError("La ruta debe ser relativa al iPhone")
+    components = [quote(part, safe="") for part in Path(relative).parts if part not in {"", "."}]
+    return _KIO_AFC_DEVICE + "/".join(components)
+
+
+def _kio_run(command: str, url: str, *, timeout: int = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["kioclient5", "--noninteractive", "--platform", "offscreen", command, url],
+        capture_output=True, text=True, check=False, timeout=timeout,
+    )
+
+
+def _kio_list_names(url: str, *, timeout: int = 30) -> list[str]:
+    result = _kio_run("ls", url, timeout=timeout)
+    if result.returncode:
+        raise OSError((result.stderr or result.stdout or "KIO no pudo leer la carpeta").strip())
+    return [line.strip() for line in result.stdout.splitlines()
+            if line.strip() and line.strip() != "."]
+
+
+def _kio_is_directory(url: str) -> bool:
+    result = _kio_run("stat", url, timeout=15)
+    if result.returncode:
+        return False
+    mime = next((line.partition(" ")[2].strip() for line in result.stdout.splitlines()
+                 if line.startswith("MIME_TYPE")), "")
+    return mime == "inode/directory"
+
+
+def _kio_exists(url: str) -> bool:
+    parent, _, encoded_name = url.rstrip("/").rpartition("/")
+    try:
+        names = _kio_list_names(parent + "/", timeout=15)
+    except OSError:
+        return False
+    return unquote(encoded_name).casefold() in {name.casefold() for name in names}
+
+
+def _kio_ensure_directory(url: str) -> None:
+    """Create an AFC folder by copying an empty local directory into its parent."""
+    if _kio_is_directory(url):
+        return
+    if _kio_exists(url):
+        raise FileExistsError(f"Hay un archivo con el mismo nombre que la carpeta de destino: {url}")
+    parent, _, encoded_name = url.rstrip("/").rpartition("/")
+    folder_name = unquote(encoded_name)
+    with tempfile.TemporaryDirectory(prefix="music-sync-dir-") as temp_dir:
+        local_dir = Path(temp_dir) / folder_name
+        local_dir.mkdir()
+        result = subprocess.run(
+            ["kioclient5", "--noninteractive", "--platform", "offscreen", "copy",
+             local_dir.resolve().as_uri(), parent + "/"],
+            capture_output=True, text=True, check=False, timeout=60,
+        )
+    if result.returncode and not _kio_is_directory(url):
+        detail = (result.stderr or result.stdout or "KIO no pudo crear la carpeta").strip()
+        raise OSError(detail)
+    if not _kio_is_directory(url):
+        raise OSError(f"KIO no creó la carpeta de destino: {url}")
+
+
+@app.route("/sync/devices")
+def sync_devices():
+    devices = []
+    try:
+        # Dolphin's KIO AFC backend exposes the same afc://iphone/ tree users
+        # see in the file manager, including Music and Books.
+        _kio_list_names(_KIO_AFC_DEVICE, timeout=10)
+        devices.append({
+            "path": _KIO_AFC_DEVICE, "name": "iPhone (Dolphin AFC)",
+            "free_bytes": _sync_free_bytes(_KIO_AFC_DEVICE),
+            "writable": True, "kind": "kio-afc",
+        })
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for root in _sync_mounts():
+        free = _sync_free_bytes(root)
+        is_afc = "afc:host=" in str(root)
+        devices.append({
+            "path": str(root),
+            "name": "iPhone (Documentos)" if is_afc else root.name,
+            "free_bytes": free,
+            "writable": os.access(root, os.W_OK),
+            "kind": "afc-documents" if is_afc else "filesystem",
+        })
+    devices.sort(key=lambda device: (device["kind"] not in {"kio-afc", "afc-documents"}, device["kind"] != "kio-afc", device["name"].casefold()))
+    return jsonify({"devices": devices, "source": str(_music_root())})
+
+
+def _sync_target(device: str, subfolder: str, *, create: bool = False) -> tuple[Path, Path]:
+    """Resolve a requested path while keeping it inside a currently mounted device."""
+    if (".." in Path(subfolder).parts or Path(subfolder).is_absolute()
+            or "://" in subfolder or subfolder.casefold().startswith("afc:")):
+        raise ValueError("Ruta de destino no válida")
+    device_root = Path(device).resolve(strict=True)
+    if device_root not in _sync_mounts() or not device_root.is_dir():
+        raise ValueError("El dispositivo ya no está montado o no es un destino admitido")
+    target = device_root / subfolder if subfolder else device_root
+    target.resolve().relative_to(device_root)
+    if create:
+        target.mkdir(parents=True, exist_ok=True)
+    if target.exists() and not target.is_dir():
+        raise ValueError("El destino no es una carpeta")
+    return device_root, target
+
+
+@app.route("/sync/browse", methods=["POST"])
+def sync_browse():
+    data = request.get_json(silent=True) or {}
+    device = str(data.get("device") or "")
+    relative = str(data.get("path") or "").strip().strip("/")
+    try:
+        if device == _KIO_AFC_DEVICE:
+            url = _kio_url(device, relative)
+            names = _kio_list_names(url)
+            folders = [{"name": name} for name in names
+                       if _kio_is_directory(_kio_url(device, f"{relative}/{name}".strip("/")))]
+            return jsonify({"path": relative, "folders": folders})
+        _root, folder = _sync_target(device, relative)
+        entries = []
+        if folder.is_dir():
+            for item in sorted(folder.iterdir(), key=lambda path: (not path.is_dir(), path.name.casefold())):
+                try:
+                    if item.is_dir() and not item.is_symlink():
+                        entries.append({"name": item.name})
+                except OSError:
+                    continue
+        return jsonify({"path": relative, "folders": entries})
+    except (OSError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/sync/open", methods=["POST"])
+def sync_open():
+    data = request.get_json(silent=True) or {}
+    device = str(data.get("device") or "")
+    relative = str(data.get("path") or "").strip().strip("/")
+    try:
+        if device == _KIO_AFC_DEVICE:
+            url = _kio_url(device, relative)
+            if not _kio_is_directory(url):
+                return jsonify({"error": "No encontré esa carpeta en el iPhone"}), 404
+            subprocess.Popen(["kioclient5", "exec", url], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+            return jsonify({"opened": url})
+        _root, folder = _sync_target(device, relative, create=True)
+        if sys.platform.startswith("linux"):
+            subprocess.Popen(["xdg-open", str(folder)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(folder)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            return jsonify({"error": "Abrir la carpeta del dispositivo está disponible en Linux y macOS"}), 400
+        return jsonify({"opened": str(folder)})
+    except (OSError, ValueError) as exc:
+        return jsonify({"error": f"No se pudo abrir la carpeta: {exc}"}), 400
+
+
+@app.route("/sync/scan")
+def sync_scan():
+    root = _music_root()
+    if not root.is_dir():
+        return jsonify({"error": f"No existe la carpeta de música: {root}"}), 404
+    folders = []
+    try:
+        children = sorted((p for p in root.iterdir() if p.is_dir() and not p.is_symlink()), key=lambda p: p.name.casefold())
+    except OSError as exc:
+        return jsonify({"error": str(exc)}), 500
+    for folder in children:
+        size, count = _sync_audio_size(folder)
+        folders.append({"name": folder.name, "bytes": size, "files": count})
+    return jsonify({"source": str(root), "folders": folders})
+
+
+@app.route("/sync/copy", methods=["POST"])
+def sync_copy():
+    data = request.get_json(silent=True) or {}
+    selected = data.get("folders")
+    device = str(data.get("device") or "")
+    subfolder = str(data.get("subfolder") or "").strip().strip("/")
+    if not isinstance(selected, list) or not selected:
+        return jsonify({"error": "Selecciona al menos una carpeta"}), 400
+    if not device or ".." in Path(subfolder).parts or Path(subfolder).is_absolute() or "://" in subfolder or subfolder.casefold().startswith("afc:"):
+        return jsonify({"error": "Escribe una carpeta relativa, por ejemplo Documents/com.foobar2000.mobile. No pegues aquí una URL afc://; selecciona el iPhone en Dispositivo montado."}), 400
+    # Validate and launch the transfer in the background; the browser polls
+    # /sync/progress so users see completed and remaining file counts.
+    try:
+        root = _music_root()
+        for name in selected:
+            if not isinstance(name, str) or name in {"", ".", ".."} or Path(name).name != name:
+                return jsonify({"error": "Selección de carpetas no válida"}), 400
+            if not (root / name).is_dir() or (root / name).is_symlink():
+                return jsonify({"error": f"La carpeta ya no existe: {name}"}), 400
+        if device == _KIO_AFC_DEVICE:
+            remote = _kio_url(device, subfolder)
+            if not _kio_is_directory(remote):
+                return jsonify({"error": "La carpeta de destino no existe en el iPhone"}), 404
+            free = _sync_free_bytes(device)
+        else:
+            device_root = Path(device).resolve(strict=True)
+            if device_root not in _sync_mounts():
+                return jsonify({"error": "El dispositivo ya no está montado"}), 400
+            target = device_root / subfolder if subfolder else device_root
+            target.resolve().relative_to(device_root)
+            target.mkdir(parents=True, exist_ok=True)
+            free = _sync_free_bytes(device_root)
+        required = sum(_sync_audio_size(root / name)[0] for name in selected)
+        if free is not None and required > free:
+            return jsonify({"error": "No hay espacio suficiente en el destino", "required_bytes": required, "free_bytes": free}), 507
+        job_id = os.urandom(12).hex()
+        with _sync_jobs_lock:
+            _sync_jobs[job_id] = {"status": "running", "done": 0, "total": 0, "copied": 0, "skipped": 0, "current": "Iniciando…", "error": ""}
+        threading.Thread(target=_sync_job_worker, args=(job_id, selected, device, subfolder), daemon=True).start()
+        return jsonify({"job_id": job_id, "required_bytes": required, "free_bytes": free,
+                        "target": remote if device == _KIO_AFC_DEVICE else str(target)})
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return jsonify({"error": f"No se pudo iniciar la copia: {exc}"}), 400
+
+
+@app.route("/sync/compare", methods=["POST"])
+def sync_compare():
+    data = request.get_json(silent=True) or {}
+    selected = data.get("folders")
+    device = str(data.get("device") or "")
+    subfolder = str(data.get("subfolder") or "").strip().strip("/")
+    if not isinstance(selected, list) or not selected:
+        return jsonify({"error": "Selecciona al menos una carpeta"}), 400
+    if not device or ".." in Path(subfolder).parts or Path(subfolder).is_absolute() or "://" in subfolder or subfolder.casefold().startswith("afc:"):
+        return jsonify({"error": "Escribe una carpeta relativa, por ejemplo Documents/com.foobar2000.mobile. No pegues aquí una URL afc://; selecciona el iPhone en Dispositivo montado."}), 400
+    if device == _KIO_AFC_DEVICE:
+        try:
+            root = _music_root()
+            missing = []
+            present_tracks = []
+            conflicts = []
+            present_count = total = 0
+            remote_names_cache = {}
+            for name in selected:
+                if not isinstance(name, str) or name in {"", ".", ".."} or Path(name).name != name:
+                    return jsonify({"error": "Selección de carpetas no válida"}), 400
+                source = root / name
+                if not source.is_dir() or source.is_symlink():
+                    return jsonify({"error": f"La carpeta ya no existe: {name}"}), 400
+                remote_source = _kio_url(device, "/".join(part for part in [subfolder, name] if part))
+                blocked = _kio_exists(remote_source) and not _kio_is_directory(remote_source)
+                for source in _sync_audio_files(source):
+                    total += 1
+                    item = {"path": str(source.relative_to(root)), "bytes": source.stat().st_size}
+                    if blocked:
+                        conflicts.append(item)
+                        continue
+                    relative_dir = source.parent.relative_to(root)
+                    remote_dir = _kio_url(device, "/".join(part for part in [subfolder, str(relative_dir)] if part))
+                    if remote_dir not in remote_names_cache:
+                        try:
+                            remote_names_cache[remote_dir] = {item.casefold() for item in _kio_list_names(remote_dir.rstrip("/") + "/")}
+                        except OSError:
+                            remote_names_cache[remote_dir] = set()
+                    remote_names = remote_names_cache[remote_dir]
+                    if source.name.casefold() in remote_names:
+                        present_count += 1
+                        present_tracks.append(item)
+                    else:
+                        missing.append(item)
+            missing.sort(key=lambda item: item["path"].casefold())
+            present_tracks.sort(key=lambda item: item["path"].casefold())
+            conflicts.sort(key=lambda item: item["path"].casefold())
+            return jsonify({"total": total, "present": present_count, "present_tracks": present_tracks,
+                            "missing": missing, "conflicts": conflicts,
+                            "missing_bytes": sum(item["bytes"] for item in missing),
+                            "target": _kio_url(device, subfolder)})
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return jsonify({"error": f"No se pudo comparar con el contenido de Dolphin: {exc}"}), 502
+    try:
+        device_root = Path(device).resolve(strict=True)
+        if device_root not in _sync_mounts() or not device_root.is_dir():
+            raise ValueError
+        target = device_root / subfolder if subfolder else device_root
+        target.resolve().relative_to(device_root)
+        root = _music_root()
+        source_files = []
+        conflicting_roots = set()
+        for name in selected:
+            if not isinstance(name, str) or name in {"", ".", ".."} or Path(name).name != name:
+                return jsonify({"error": "Selección de carpetas no válida"}), 400
+            source = root / name
+            if not source.is_dir() or source.is_symlink():
+                return jsonify({"error": f"La carpeta ya no existe: {name}"}), 400
+            destination_root = target / name
+            if destination_root.exists() and not destination_root.is_dir():
+                conflicting_roots.add(name.casefold())
+            for current, _dirs, files in os.walk(source, followlinks=False):
+                for filename in files:
+                    path = Path(current) / filename
+                    if path.suffix.casefold() in SUPPORTED_AUDIO and path.is_file():
+                        source_files.append((path, path.relative_to(root)))
+        destination_files = set()
+        for current, _dirs, files in os.walk(target, followlinks=False) if target.is_dir() else []:
+            for filename in files:
+                path = Path(current) / filename
+                if path.suffix.casefold() in SUPPORTED_AUDIO and path.is_file():
+                    destination_files.add(str(path.relative_to(target)).casefold())
+        missing = []
+        present_tracks = []
+        conflicts = []
+        present_count = 0
+        for source, relative in source_files:
+            relative_text = str(relative)
+            item = {"path": relative_text, "bytes": source.stat().st_size}
+            if relative.parts[0].casefold() in conflicting_roots:
+                conflicts.append(item)
+                continue
+            if relative_text.casefold() in destination_files:
+                present_count += 1
+                present_tracks.append(item)
+            else:
+                missing.append(item)
+        missing.sort(key=lambda item: item["path"].casefold())
+        present_tracks.sort(key=lambda item: item["path"].casefold())
+        conflicts.sort(key=lambda item: item["path"].casefold())
+        return jsonify({"total": len(source_files), "present": present_count, "present_tracks": present_tracks,
+                        "missing": missing, "conflicts": conflicts,
+                        "missing_bytes": sum(item["bytes"] for item in missing), "target": str(target)})
+    except (OSError, ValueError) as exc:
+        return jsonify({"error": f"No se pudo comparar el destino: {exc}"}), 400
 
 
 def _mark_catalog_download(catalog_dir: Path, artist: str, title: str, audio_path: Path) -> None:
